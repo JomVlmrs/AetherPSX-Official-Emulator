@@ -1,0 +1,243 @@
+package com.example.psp.emu
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * PSP Allegrex Physical / Virtual Memory Map:
+ * - 0x00010000 .. 0x00013FFF : 16 KB Scratchpad
+ * - 0x04000000 .. 0x041FFFFF : 2 MB VRAM (mirrored at 0x44000000)
+ * - 0x08000000 .. 0x08FFFFFF : 16 MB Main User RAM (expandable to 32 MB)
+ */
+class PspMemory {
+  companion object {
+    const val SCRATCHPAD_BASE = 0x00010000
+    const val SCRATCHPAD_SIZE = 16 * 1024
+
+    const val VRAM_BASE = 0x04000000
+    const val VRAM_SIZE = 2 * 1024 * 1024 // 512 * 272 * 4 * 2 buffers
+
+    const val RAM_BASE = 0x08000000
+    const val RAM_SIZE = 16 * 1024 * 1024
+
+    const val PS1_RAM_SIZE = 2 * 1024 * 1024
+  }
+
+  val scratchpad = ByteArray(SCRATCHPAD_SIZE)
+  val vram = IntArray(VRAM_SIZE / 4) // Stored as 32-bit words for fast framebuffer access
+  val ram = ByteArray(RAM_SIZE)
+  val ps1Ram = ByteArray(PS1_RAM_SIZE)
+  @Volatile var ps1Mode: Boolean = false
+
+  fun reset(enablePs1Mode: Boolean = false) {
+    ps1Mode = enablePs1Mode
+    scratchpad.fill(0)
+    vram.fill(0xFF000000.toInt())
+    ram.fill(0)
+    ps1Ram.fill(0)
+  }
+
+  private fun normalizeAddr(addr: Int): Int {
+    // Strip uncached / kernel segment mirrors (0x44000000 -> 0x04000000, 0x88000000 -> 0x08000000, 0x80010000 -> 0x00010000)
+    return addr and 0x1FFFFFFF
+  }
+
+  fun readByte(addr: Int): Int {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p in 0 until PS1_RAM_SIZE) {
+      return ps1Ram[p].toInt() and 0xFF
+    }
+    return when {
+      p in RAM_BASE until (RAM_BASE + RAM_SIZE) -> ram[p - RAM_BASE].toInt() and 0xFF
+      p in SCRATCHPAD_BASE until (SCRATCHPAD_BASE + SCRATCHPAD_SIZE) -> scratchpad[p - SCRATCHPAD_BASE].toInt() and 0xFF
+      p in VRAM_BASE until (VRAM_BASE + VRAM_SIZE) -> {
+        val word = vram[(p - VRAM_BASE) ushr 2]
+        val shift = (p and 3) * 8
+        (word ushr shift) and 0xFF
+      }
+      else -> 0
+    }
+  }
+
+  fun readHalf(addr: Int): Int {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p >= 0 && p + 1 < PS1_RAM_SIZE) {
+      return (ps1Ram[p].toInt() and 0xFF) or ((ps1Ram[p + 1].toInt() and 0xFF) shl 8)
+    }
+    return when {
+      p >= RAM_BASE && p + 1 < RAM_BASE + RAM_SIZE -> {
+        val off = p - RAM_BASE
+        (ram[off].toInt() and 0xFF) or ((ram[off + 1].toInt() and 0xFF) shl 8)
+      }
+      p >= SCRATCHPAD_BASE && p + 1 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE -> {
+        val off = p - SCRATCHPAD_BASE
+        (scratchpad[off].toInt() and 0xFF) or ((scratchpad[off + 1].toInt() and 0xFF) shl 8)
+      }
+      p in VRAM_BASE until (VRAM_BASE + VRAM_SIZE) -> {
+        val word = vram[(p - VRAM_BASE) ushr 2]
+        val shift = (p and 2) * 8
+        (word ushr shift) and 0xFFFF
+      }
+      else -> 0
+    }
+  }
+
+  fun readWord(addr: Int): Int {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p >= 0 && p + 3 < PS1_RAM_SIZE) {
+      return (ps1Ram[p].toInt() and 0xFF) or
+        ((ps1Ram[p + 1].toInt() and 0xFF) shl 8) or
+        ((ps1Ram[p + 2].toInt() and 0xFF) shl 16) or
+        ((ps1Ram[p + 3].toInt() and 0xFF) shl 24)
+    }
+    return when {
+      p >= RAM_BASE && p + 3 < RAM_BASE + RAM_SIZE -> {
+        val off = p - RAM_BASE
+        (ram[off].toInt() and 0xFF) or
+          ((ram[off + 1].toInt() and 0xFF) shl 8) or
+          ((ram[off + 2].toInt() and 0xFF) shl 16) or
+          ((ram[off + 3].toInt() and 0xFF) shl 24)
+      }
+      p >= SCRATCHPAD_BASE && p + 3 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE -> {
+        val off = p - SCRATCHPAD_BASE
+        (scratchpad[off].toInt() and 0xFF) or
+          ((scratchpad[off + 1].toInt() and 0xFF) shl 8) or
+          ((scratchpad[off + 2].toInt() and 0xFF) shl 16) or
+          ((scratchpad[off + 3].toInt() and 0xFF) shl 24)
+      }
+      p >= VRAM_BASE && p + 3 < VRAM_BASE + VRAM_SIZE -> {
+        vram[(p - VRAM_BASE) ushr 2]
+      }
+      else -> 0
+    }
+  }
+
+  fun writeByte(addr: Int, value: Int) {
+    val p = normalizeAddr(addr)
+    val b = (value and 0xFF).toByte()
+    if (ps1Mode && p in 0 until PS1_RAM_SIZE) {
+      ps1Ram[p] = b
+      return
+    }
+    when {
+      p in RAM_BASE until (RAM_BASE + RAM_SIZE) -> ram[p - RAM_BASE] = b
+      p in SCRATCHPAD_BASE until (SCRATCHPAD_BASE + SCRATCHPAD_SIZE) -> scratchpad[p - SCRATCHPAD_BASE] = b
+      p in VRAM_BASE until (VRAM_BASE + VRAM_SIZE) -> {
+        val idx = (p - VRAM_BASE) ushr 2
+        val shift = (p and 3) * 8
+        val mask = (0xFF shl shift).inv()
+        vram[idx] = (vram[idx] and mask) or ((value and 0xFF) shl shift)
+      }
+    }
+  }
+
+  fun writeHalf(addr: Int, value: Int) {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p >= 0 && p + 1 < PS1_RAM_SIZE) {
+      ps1Ram[p] = (value and 0xFF).toByte()
+      ps1Ram[p + 1] = ((value ushr 8) and 0xFF).toByte()
+      return
+    }
+    when {
+      p >= RAM_BASE && p + 1 < RAM_BASE + RAM_SIZE -> {
+        val off = p - RAM_BASE
+        ram[off] = (value and 0xFF).toByte()
+        ram[off + 1] = ((value ushr 8) and 0xFF).toByte()
+      }
+      p >= SCRATCHPAD_BASE && p + 1 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE -> {
+        val off = p - SCRATCHPAD_BASE
+        scratchpad[off] = (value and 0xFF).toByte()
+        scratchpad[off + 1] = ((value ushr 8) and 0xFF).toByte()
+      }
+      p in VRAM_BASE until (VRAM_BASE + VRAM_SIZE) -> {
+        val idx = (p - VRAM_BASE) ushr 2
+        val shift = (p and 2) * 8
+        val mask = (0xFFFF shl shift).inv()
+        vram[idx] = (vram[idx] and mask) or ((value and 0xFFFF) shl shift)
+      }
+    }
+  }
+
+  fun writeWord(addr: Int, value: Int) {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p >= 0 && p + 3 < PS1_RAM_SIZE) {
+      ps1Ram[p] = (value and 0xFF).toByte()
+      ps1Ram[p + 1] = ((value ushr 8) and 0xFF).toByte()
+      ps1Ram[p + 2] = ((value ushr 16) and 0xFF).toByte()
+      ps1Ram[p + 3] = ((value ushr 24) and 0xFF).toByte()
+      return
+    }
+    when {
+      p >= RAM_BASE && p + 3 < RAM_BASE + RAM_SIZE -> {
+        val off = p - RAM_BASE
+        ram[off] = (value and 0xFF).toByte()
+        ram[off + 1] = ((value ushr 8) and 0xFF).toByte()
+        ram[off + 2] = ((value ushr 16) and 0xFF).toByte()
+        ram[off + 3] = ((value ushr 24) and 0xFF).toByte()
+      }
+      p >= SCRATCHPAD_BASE && p + 3 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE -> {
+        val off = p - SCRATCHPAD_BASE
+        scratchpad[off] = (value and 0xFF).toByte()
+        scratchpad[off + 1] = ((value ushr 8) and 0xFF).toByte()
+        scratchpad[off + 2] = ((value ushr 16) and 0xFF).toByte()
+        scratchpad[off + 3] = ((value ushr 24) and 0xFF).toByte()
+      }
+      p >= VRAM_BASE && p + 3 < VRAM_BASE + VRAM_SIZE -> {
+        vram[(p - VRAM_BASE) ushr 2] = value
+      }
+    }
+  }
+
+  fun writeBytes(addr: Int, data: ByteArray, offset: Int = 0, length: Int = data.size) {
+    val p = normalizeAddr(addr)
+    if (ps1Mode && p >= 0 && p + length <= PS1_RAM_SIZE) {
+      System.arraycopy(data, offset, ps1Ram, p, length)
+      return
+    }
+    if (p >= RAM_BASE && p + length <= RAM_BASE + RAM_SIZE) {
+      System.arraycopy(data, offset, ram, p - RAM_BASE, length)
+    } else {
+      for (i in 0 until length) {
+        writeByte(addr + i, data[offset + i].toInt())
+      }
+    }
+  }
+
+  fun readAsciiString(addr: Int, maxLen: Int = 128): String {
+    val sb = StringBuilder()
+    for (i in 0 until maxLen) {
+      val c = readByte(addr + i)
+      if (c == 0) break
+      sb.append(c.toChar())
+    }
+    return sb.toString()
+  }
+
+  fun serializeInto(dos: DataOutputStream, usedRamBytes: Int = 1024 * 1024) {
+    val clamped = usedRamBytes.coerceIn(0, RAM_SIZE)
+    dos.writeInt(clamped)
+    dos.write(ram, 0, clamped)
+    dos.write(scratchpad)
+    // Save active first 512KB of VRAM (front/back buffer)
+    val vramWords = minOf(vram.size, 512 * 272 * 2)
+    dos.writeInt(vramWords)
+    val bb = ByteBuffer.allocate(vramWords * 4).order(ByteOrder.LITTLE_ENDIAN)
+    for (i in 0 until vramWords) bb.putInt(vram[i])
+    dos.write(bb.array())
+  }
+
+  fun deserializeFrom(dis: DataInputStream) {
+    val ramLen = dis.readInt().coerceIn(0, RAM_SIZE)
+    dis.readFully(ram, 0, ramLen)
+    dis.readFully(scratchpad)
+    val vramWords = dis.readInt().coerceIn(0, vram.size)
+    val bytes = ByteArray(vramWords * 4)
+    dis.readFully(bytes)
+    val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    for (i in 0 until vramWords) vram[i] = bb.getInt(i * 4)
+  }
+}

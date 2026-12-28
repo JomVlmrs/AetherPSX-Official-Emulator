@@ -1,0 +1,6 @@
+{
+  "name": "AetherPSX",
+  "description": "Authentic PSP XMB interface, Memory Stick PSP folder manager, and built-in MIPS emulator for .ISO, .CSO, and .PBP titles.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
