@@ -149,6 +149,11 @@ fun XmbScreen(
   onRebootVsh: () -> Unit = {},
   onImportIconPack: () -> Unit = {},
   onClearIconPack: () -> Unit = {},
+  onSelectFolderDir: (com.example.psp.xmb.PspFolderSlot) -> Unit = {},
+  onClearFolderDir: (com.example.psp.xmb.PspFolderSlot) -> Unit = {},
+  onOpenFolderDirectories: () -> Unit = {},
+  onToggleAutoScan: () -> Unit = {},
+  onSyncAllFolders: () -> Unit = {},
 ) {
   val activeCategory = XmbCategory.entries[state.selectedCategoryIndex]
   val items = itemsForCategory(activeCategory)
@@ -248,6 +253,7 @@ fun XmbScreen(
         categoryTitle = activeCategory.title.uppercase(),
         firmwareVersion = state.xmbFirmwareVersion,
         isWirelessConnected = isWirelessConnected,
+        isSyncing = state.isSyncing,
         onOpenMemoryStick = onOpenMemoryStick,
         modifier = Modifier
           .align(Alignment.TopCenter)
@@ -343,6 +349,11 @@ fun XmbScreen(
       onRebootVsh = onRebootVsh,
       onImportIconPack = onImportIconPack,
       onClearIconPack = onClearIconPack,
+      onSelectFolderDir = onSelectFolderDir,
+      onClearFolderDir = onClearFolderDir,
+      onOpenFolderDirectories = onOpenFolderDirectories,
+      onToggleAutoScan = onToggleAutoScan,
+      onSyncAllFolders = onSyncAllFolders,
     )
 
     // 5. Authentic PSP Gameboot Splash Sequence
@@ -432,6 +443,7 @@ private fun PspTopStatusBar(
   categoryTitle: String,
   firmwareVersion: String,
   isWirelessConnected: Boolean,
+  isSyncing: Boolean,
   onOpenMemoryStick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -462,11 +474,19 @@ private fun PspTopStatusBar(
       letterSpacing = 2.5.sp,
     )
 
-    // Right: Wireless Controller indicator (when connected) + Date & Time + Battery Icon with 3 segments
+    // Right: Sync indicator + Wireless Controller indicator + Date & Time + Battery Icon with 3 segments
     Row(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      if (isSyncing) {
+        Icon(
+          imageVector = Icons.Default.Sync,
+          contentDescription = "Syncing folders",
+          tint = Color(0xFF64F4FF),
+          modifier = Modifier.size(16.dp),
+        )
+      }
       if (isWirelessConnected) {
         Icon(
           imageVector = Icons.Default.Gamepad,
@@ -1009,7 +1029,14 @@ private fun actionVectorIcon(type: XmbActionType): ImageVector = when (type) {
   XmbActionType.THEME_SETTINGS -> Icons.Default.Photo
   XmbActionType.SOUND_SETTINGS -> Icons.Default.MusicNote
   XmbActionType.DISPLAY_SCANLINES -> Icons.Default.Movie
-  XmbActionType.MEMORY_STICK_EXPLORER, XmbActionType.EXPORT_PSP_FOLDER -> Icons.Default.Folder
+  XmbActionType.MEMORY_STICK_EXPLORER,
+  XmbActionType.FOLDER_DIRECTORIES,
+  XmbActionType.SELECT_FOLDER_DIR,
+  XmbActionType.EXPORT_PSP_FOLDER,
+  -> Icons.Default.Folder
+  XmbActionType.SYNC_ALL_FOLDERS,
+  XmbActionType.TOGGLE_AUTO_SCAN,
+  -> Icons.Default.Sync
   XmbActionType.SAVED_DATA_UTILITY_HEADER -> Icons.Default.Save
   XmbActionType.INSTALL_XMB_PACKAGE -> Icons.Default.Language
   else -> Icons.Default.Settings

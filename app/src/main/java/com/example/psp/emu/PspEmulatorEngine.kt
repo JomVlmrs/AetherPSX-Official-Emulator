@@ -59,7 +59,12 @@ class PspEmulatorEngine {
   private var activeScope: CoroutineScope? = null
   private var activeCoreName: String = "PPSSPP-HLE"
 
-  fun loadAndStart(game: PspGameEntry, scope: CoroutineScope, soundEnabled: Boolean) {
+  fun loadAndStart(
+    game: PspGameEntry,
+    scope: CoroutineScope,
+    soundEnabled: Boolean,
+    msRootOverride: File? = null,
+  ) {
     stop()
     activeScope = scope
     val isPs1Format = game.format == PspGameFormat.PS1_BIN ||
@@ -74,8 +79,8 @@ class PspEmulatorEngine {
     if (isPs1Format) psx.reset()
 
     val file = File(game.filePath)
-    // Wire ms0:/ root for sandboxed sceIoOpen/Read/Write if game sits inside Memory Stick tree
-    val msRoot = file.parentFile?.let { dir ->
+    // Wire ms0:/ root for sandboxed sceIoOpen/Read/Write so all games share the real Memory Stick SAVEDATA folder
+    val msRoot = msRootOverride ?: file.parentFile?.let { dir ->
       var cur: File? = dir
       while (cur != null && cur.name != "PSP" && cur.name != "ISO") {
         cur = cur.parentFile

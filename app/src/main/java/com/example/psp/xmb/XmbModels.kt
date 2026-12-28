@@ -13,6 +13,33 @@ enum class XmbCategory(val title: String, val subtitle: String) {
   NETWORK("Network", "XMB Package & Docs"),
 }
 
+enum class PspFolderSlot(
+  val defaultMsPath: String,
+  val label: String,
+  val category: XmbCategory,
+  val description: String,
+) {
+  MEMORY_STICK("", "Memory Stick™ Root (ms0:/)", XmbCategory.SETTINGS, "Root PSP Memory Stick directory (auto-links all subfolders)"),
+  PSP("PSP", "PSP System Root", XmbCategory.SETTINGS, "Top-level ms0:/PSP folder containing GAME, SAVEDATA & media"),
+  GAME("PSP/GAME", "Game Folder (All Games)", XmbCategory.GAME, "Flat PSP games (.ISO/.CSO/.PBP/.ELF); subfolders for PS1 & PS1-to-PSP"),
+  SAVEDATA("PSP/SAVEDATA", "Saved Data Folder", XmbCategory.GAME, "All PSP save files (PARAM.SFO, ICON0.PNG, STATE0.BIN)"),
+  PHOTO("PSP/PHOTO", "Photo", XmbCategory.PHOTO, "JPG, PNG, WEBP, BMP & GIF images"),
+  MUSIC("PSP/MUSIC", "Music", XmbCategory.MUSIC, "MP3, WAV, OGG, FLAC & M4A audio"),
+  VIDEO("PSP/VIDEO", "Video", XmbCategory.VIDEO, "MP4, MKV, WEBM & 3GP videos"),
+  COMMON("PSP/COMMON", "Common / Downloads", XmbCategory.NETWORK, "Web browser downloads & shared PSP files"),
+  THEME("PSP/THEME", "Themes & Icon Packs", XmbCategory.SETTINGS, "PTF themes & XMB icon pack ZIPs"),
+  SYSTEM("PSP/SYSTEM", "System Configuration", XmbCategory.SETTINGS, "XMB_SHELL.CFG, FOLDER_DIRS.CFG & system settings"),
+  FIRMWARE("PSP/SYSTEM/FIRMWARE", "Firmware (OFW / CFW)", XmbCategory.SETTINGS, "Official & Custom firmware EBOOTs"),
+  SEPLUGINS("seplugins", "Plugins (seplugins)", XmbCategory.SETTINGS, "CFW .PRX plugins, vsh.txt, game.txt & pops.txt");
+
+  companion object {
+    fun fromRelativePath(relPath: String): PspFolderSlot? {
+      val normalized = relPath.trim('/').uppercase()
+      return entries.firstOrNull { it.defaultMsPath.uppercase() == normalized }
+    }
+  }
+}
+
 sealed interface XmbItem {
   val id: String
   val title: String
@@ -24,6 +51,7 @@ sealed interface XmbItem {
     override val subtitle: String,
     val badge: String? = null,
     val actionType: XmbActionType,
+    val folderSlot: PspFolderSlot? = null,
   ) : XmbItem
 
   data class GameItem(
@@ -46,7 +74,7 @@ sealed interface XmbItem {
     val media: PspMediaEntry,
     val mediaKind: XmbMediaKind,
   ) : XmbItem {
-    override val id: String = "media_${media.filePath}"
+    override val id: String = "media_${media.contentUri ?: media.filePath}"
     override val title: String = media.name
     override val subtitle: String = "${media.relativePath} • ${(media.sizeBytes / 1024).coerceAtLeast(1)} KB"
   }
@@ -64,6 +92,10 @@ enum class XmbActionType {
   SOUND_SETTINGS,
   DISPLAY_SCANLINES,
   MEMORY_STICK_EXPLORER,
+  FOLDER_DIRECTORIES,
+  SELECT_FOLDER_DIR,
+  SYNC_ALL_FOLDERS,
+  TOGGLE_AUTO_SCAN,
   EXPORT_PSP_FOLDER,
   IMPORT_GAME_ROM,
   IMPORT_PHOTO,
@@ -130,6 +162,7 @@ sealed interface ActiveOverlay {
   data object FirmwareManager : ActiveOverlay
   data object CfwVshMenu : ActiveOverlay
   data object MemoryStickExplorer : ActiveOverlay
+  data object FolderDirectories : ActiveOverlay
   data object XmbPackageInstaller : ActiveOverlay
   data object ThemePicker : ActiveOverlay
   data class PhotoPreview(val media: PspMediaEntry) : ActiveOverlay

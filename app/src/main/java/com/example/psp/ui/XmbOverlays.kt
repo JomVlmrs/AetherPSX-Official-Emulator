@@ -53,6 +53,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -71,9 +72,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import android.net.Uri
 import com.example.psp.fs.PspMemoryStickManager
 import com.example.psp.xmb.ActiveOverlay
 import com.example.psp.xmb.FirmwareType
+import com.example.psp.xmb.PspFolderSlot
 import com.example.psp.xmb.XmbThemePalette
 import com.example.psp.xmb.XmbUiState
 import java.io.File
@@ -103,6 +106,11 @@ fun XmbOverlayHost(
   onRebootVsh: () -> Unit = {},
   onImportIconPack: () -> Unit = {},
   onClearIconPack: () -> Unit = {},
+  onSelectFolderDir: (PspFolderSlot) -> Unit = {},
+  onClearFolderDir: (PspFolderSlot) -> Unit = {},
+  onOpenFolderDirectories: () -> Unit = {},
+  onToggleAutoScan: () -> Unit = {},
+  onSyncAllFolders: () -> Unit = {},
 ) {
   val overlay = state.activeOverlay
   if (overlay is ActiveOverlay.None) return
@@ -185,6 +193,17 @@ fun XmbOverlayHost(
           onUp = onNavigateExplorerUp,
           onExport = onExportPspFolder,
           onImportGame = onImportGame,
+          onOpenFolderDirectories = onOpenFolderDirectories,
+          onSelectFolderDir = onSelectFolderDir,
+          onClearFolderDir = onClearFolderDir,
+        )
+        ActiveOverlay.FolderDirectories -> FolderDirectoriesContent(
+          state = state,
+          onSelectFolderDir = onSelectFolderDir,
+          onClearFolderDir = onClearFolderDir,
+          onToggleAutoScan = onToggleAutoScan,
+          onSyncAllFolders = onSyncAllFolders,
+          onDismiss = onDismiss,
         )
         ActiveOverlay.XmbPackageInstaller -> XmbPackageInstallerContent(
           state = state,
@@ -201,12 +220,16 @@ fun XmbOverlayHost(
         )
         is ActiveOverlay.PhotoPreview -> PhotoPreviewContent(
           filePath = overlay.media.filePath,
+          contentUri = overlay.media.contentUri,
           title = overlay.media.name,
+          subtitle = overlay.media.relativePath,
           onDismiss = onDismiss,
         )
         is ActiveOverlay.VideoPreview -> VideoPreviewContent(
           filePath = overlay.media.filePath,
+          contentUri = overlay.media.contentUri,
           title = overlay.media.name,
+          subtitle = overlay.media.relativePath,
           onDismiss = onDismiss,
         )
         is ActiveOverlay.GameInspector -> GameInspectorContent(
@@ -268,8 +291,16 @@ private fun MemoryStickExplorerContent(
   onUp: () -> Unit,
   onExport: () -> Unit,
   onImportGame: () -> Unit,
+  onOpenFolderDirectories: () -> Unit,
+  onSelectFolderDir: (PspFolderSlot) -> Unit,
+  onClearFolderDir: (PspFolderSlot) -> Unit,
 ) {
   val displayPath = if (state.explorerPath.isEmpty()) "ms0:/" else "ms0:/${state.explorerPath}/"
+  val currentSlot = PspFolderSlot.fromRelativePath(state.explorerPath)
+  val currentExplicit = currentSlot != null && state.customFolderDirs.containsKey(currentSlot)
+  val currentEffectiveLabel = currentSlot?.let { state.effectiveFolderLabel(it) }
+  val currentInherited = currentSlot != null && state.isInheritedFolder(currentSlot)
+
   Column(modifier = Modifier.fillMaxWidth()) {
     OverlayHeader(
       title = "Memory Stick™ Directory",
@@ -278,27 +309,119 @@ private fun MemoryStickExplorerContent(
       onClose = onDismiss,
     )
 
+    if (currentSlot != null) {
+      Surface(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = if (currentEffectiveLabel != null) {
+          MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        } else {
+          MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+        },
+        border = androidx.compose.foundation.BorderStroke(
+          1.dp,
+          if (currentEffectiveLabel != null) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+          } else {
+            MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+          },
+        ),
+      ) {
+        Column(
+          modifier = Modifier.padding(12.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Column {
+            Text(
+              text = currentSlot.label,
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.SemiBold,
+              color = Color.White,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = when {
+                currentInherited && currentEffectiveLabel != null -> "Via parent: $currentEffectiveLabel • Override anytime"
+                currentEffectiveLabel != null -> "Selected: $currentEffectiveLabel"
+                else -> "Default: $displayPath • Tap to choose a device folder"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = if (currentEffectiveLabel != null) Color(0xFF64F4FF) else Color.White.copy(alpha = 0.72f),
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Button(
+              onClick = { onSelectFolderDir(currentSlot) },
+              enabled = !state.isBusy,
+              modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("explorer_select_current_dir"),
+            ) {
+              Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(
+                when {
+                  currentExplicit -> "Change Dir"
+                  currentInherited -> "Override Dir"
+                  else -> "Select Dir"
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (currentExplicit) {
+              OutlinedButton(
+                onClick = { onClearFolderDir(currentSlot) },
+                enabled = !state.isBusy,
+                modifier = Modifier
+                  .height(48.dp)
+                  .testTag("explorer_reset_current_dir"),
+              ) {
+                Text("Reset")
+              }
+            }
+          }
+        }
+      }
+      Spacer(Modifier.height(10.dp))
+    }
+
     Row(
       modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 16.dp),
       horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Button(
-        onClick = onExport,
-        modifier = Modifier.weight(1f).testTag("explorer_select_dir_button"),
+      OutlinedButton(
+        onClick = onOpenFolderDirectories,
+        modifier = Modifier
+          .weight(1f)
+          .height(48.dp)
+          .testTag("explorer_select_dir_button"),
       ) {
         Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Select Directory", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("All Folders", maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
       OutlinedButton(
         onClick = onExport,
-        modifier = Modifier.weight(1f).testTag("explorer_export_psp_button"),
+        modifier = Modifier
+          .weight(1f)
+          .height(48.dp)
+          .testTag("explorer_export_psp_button"),
       ) {
         Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Mirror PSP/ Tree", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("Mirror PSP/", maxLines = 1, overflow = TextOverflow.Ellipsis)
       }
     }
 
@@ -307,11 +430,15 @@ private fun MemoryStickExplorerContent(
     LazyColumn(
       modifier = Modifier
         .fillMaxWidth()
-        .heightIn(min = 220.dp, max = 380.dp)
+        .heightIn(min = 200.dp, max = 360.dp)
         .padding(horizontal = 16.dp),
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       items(state.explorerNodes, key = { it.relativePath }) { node ->
+        val nodeSlot = if (node.isDirectory) PspFolderSlot.fromRelativePath(node.relativePath) else null
+        val nodeLabel = nodeSlot?.let { state.effectiveFolderLabel(it) }
+        val nodeInherited = nodeSlot != null && state.isInheritedFolder(nodeSlot)
+        val nodeExplicit = nodeSlot != null && state.customFolderDirs.containsKey(nodeSlot)
         Surface(
           modifier = Modifier
             .fillMaxWidth()
@@ -320,18 +447,30 @@ private fun MemoryStickExplorerContent(
               onOpenFolder(node.relativePath)
             },
           shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+          color = if (nodeExplicit) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+          } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+          },
         ) {
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 12.dp),
+              .padding(start = 12.dp, end = if (nodeSlot != null) 4.dp else 12.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Icon(
-              imageVector = if (node.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+              imageVector = when {
+                nodeSlot == PspFolderSlot.SAVEDATA -> Icons.Default.Save
+                node.isDirectory -> Icons.Default.Folder
+                else -> Icons.Default.InsertDriveFile
+              },
               contentDescription = null,
-              tint = if (node.isDirectory) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+              tint = when {
+                nodeExplicit -> Color(0xFF64F4FF)
+                node.isDirectory -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+              },
               modifier = Modifier.size(22.dp),
             )
             Spacer(Modifier.width(12.dp))
@@ -340,24 +479,50 @@ private fun MemoryStickExplorerContent(
                 node.name,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
               Text(
-                if (node.isDirectory) "${node.childrenCount} item(s)" else "${node.sizeBytes} bytes",
+                text = when {
+                  nodeSlot != null && nodeLabel != null && nodeInherited ->
+                    "${node.childrenCount} item(s) • Via parent"
+                  nodeSlot != null && nodeLabel != null ->
+                    "${node.childrenCount} item(s) • $nodeLabel"
+                  node.isDirectory -> "${node.childrenCount} item(s)"
+                  else -> "${node.sizeBytes} bytes"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (nodeLabel != null) Color(0xFF64F4FF) else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
+            }
+            if (nodeSlot != null) {
+              IconButton(
+                onClick = { onSelectFolderDir(nodeSlot) },
+                modifier = Modifier
+                  .size(48.dp)
+                  .testTag("explorer_pick_dir_${nodeSlot.name.lowercase()}"),
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Settings,
+                  contentDescription = "Select directory for ${node.name}",
+                  tint = if (nodeExplicit) Color(0xFF64F4FF) else MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
             }
           }
         }
       }
     }
 
-    Spacer(Modifier.height(12.dp))
+    Spacer(Modifier.height(10.dp))
     Text(
       text = "Standard layout: ${PspMemoryStickManager.STANDARD_PSP_FOLDERS.joinToString(", ")}",
       style = MaterialTheme.typography.labelSmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+      modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
     )
   }
 }
@@ -541,13 +706,15 @@ private fun ThemePickerContent(
 @Composable
 private fun PhotoPreviewContent(
   filePath: String,
+  contentUri: String?,
   title: String,
+  subtitle: String,
   onDismiss: () -> Unit,
 ) {
   Column(modifier = Modifier.fillMaxWidth()) {
-    OverlayHeader(title = title, subtitle = "ms0:/PSP/PHOTO", onClose = onDismiss)
+    OverlayHeader(title = title, subtitle = subtitle, onClose = onDismiss)
     AsyncImage(
-      model = File(filePath),
+      model = if (contentUri != null) Uri.parse(contentUri) else File(filePath),
       contentDescription = title,
       modifier = Modifier
         .fillMaxWidth()
@@ -563,11 +730,13 @@ private fun PhotoPreviewContent(
 @Composable
 private fun VideoPreviewContent(
   filePath: String,
+  contentUri: String?,
   title: String,
+  subtitle: String,
   onDismiss: () -> Unit,
 ) {
   Column(modifier = Modifier.fillMaxWidth()) {
-    OverlayHeader(title = title, subtitle = "ms0:/PSP/VIDEO", onClose = onDismiss)
+    OverlayHeader(title = title, subtitle = subtitle, onClose = onDismiss)
     Box(
       modifier = Modifier
         .fillMaxWidth()
@@ -579,7 +748,11 @@ private fun VideoPreviewContent(
       AndroidView(
         factory = { ctx ->
           VideoView(ctx).apply {
-            setVideoPath(filePath)
+            if (contentUri != null) {
+              setVideoURI(Uri.parse(contentUri))
+            } else {
+              setVideoPath(filePath)
+            }
             val ctrl = MediaController(ctx)
             ctrl.setAnchorView(this)
             setMediaController(ctrl)
@@ -672,7 +845,7 @@ private fun SaveOptionsContent(
   Column(modifier = Modifier.fillMaxWidth()) {
     OverlayHeader(
       title = save.title,
-      subtitle = "ms0:/PSP/SAVEDATA/${save.folderName}",
+      subtitle = save.displayLocation,
       onClose = onDismiss,
     )
     Column(
@@ -1213,6 +1386,236 @@ private fun VshMenuRow(
         fontSize = 13.sp,
         color = Color(0xFF64F4FF),
       )
+    }
+  }
+}
+
+@Composable
+private fun FolderDirectoriesContent(
+  state: XmbUiState,
+  onSelectFolderDir: (PspFolderSlot) -> Unit,
+  onClearFolderDir: (PspFolderSlot) -> Unit,
+  onToggleAutoScan: () -> Unit,
+  onSyncAllFolders: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .heightIn(max = 580.dp)
+      .padding(bottom = 12.dp),
+  ) {
+    OverlayHeader(
+      title = "PSP Folder Directories",
+      subtitle = "Unified Game folder, real PSP SAVEDATA & auto-scan for all folders",
+      onClose = onDismiss,
+    )
+    LazyColumn(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      item {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+          ),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = Icons.Default.Sync,
+                contentDescription = null,
+                tint = Color(0xFF64F4FF),
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(Modifier.width(10.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Auto-Scan & Sync All Folders",
+                  style = MaterialTheme.typography.titleSmall,
+                  fontWeight = FontWeight.SemiBold,
+                  color = Color.White,
+                )
+                Text(
+                  text = if (state.isSyncing) "Scanning all folders..." else state.lastSyncLabel,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = Color.White.copy(alpha = 0.72f),
+                )
+              }
+              Switch(
+                checked = state.autoScanEnabled,
+                onCheckedChange = { onToggleAutoScan() },
+                modifier = Modifier.testTag("auto_scan_toggle"),
+              )
+            }
+            if (state.isSyncing) {
+              LinearProgressIndicator(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(4.dp)),
+              )
+            }
+            Button(
+              onClick = onSyncAllFolders,
+              enabled = !state.isSyncing && !state.isBusy,
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("sync_all_folders_button"),
+            ) {
+              Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(8.dp))
+              Text(if (state.isSyncing) "Syncing..." else "Sync All Folders Now", maxLines = 1)
+            }
+          }
+        }
+      }
+
+      items(PspFolderSlot.entries) { slot ->
+        val isExplicit = state.customFolderDirs.containsKey(slot)
+        val effectiveLabel = state.effectiveFolderLabel(slot)
+        val isInherited = state.isInheritedFolder(slot)
+        val isLinked = !effectiveLabel.isNullOrBlank()
+        val itemCountLabel = when (slot) {
+          PspFolderSlot.MEMORY_STICK -> if (isLinked) "${state.customSlotFileCounts[slot] ?: 0} root item(s)" else "Root"
+          PspFolderSlot.PSP -> if (isLinked) "${state.customSlotFileCounts[slot] ?: 0} item(s)" else "Default"
+          PspFolderSlot.GAME -> "${state.games.size} game(s)"
+          PspFolderSlot.SAVEDATA -> "${state.saves.size} save(s)"
+          PspFolderSlot.PHOTO -> "${state.photos.size} image(s)"
+          PspFolderSlot.MUSIC -> "${state.music.size} track(s)"
+          PspFolderSlot.VIDEO -> "${state.videos.size} video(s)"
+          PspFolderSlot.COMMON -> "${state.commonFiles.size} file(s)"
+          PspFolderSlot.THEME -> if (isLinked) "${state.customThemeFileCount} file(s)" else (state.customIconPackName ?: "Built-in")
+          PspFolderSlot.SYSTEM -> if (isLinked) "${state.customSlotFileCounts[slot] ?: 0} file(s)" else "Default"
+          PspFolderSlot.FIRMWARE -> if (isLinked) "${state.customFirmwareFileCount} file(s)" else "${state.importedFirmwares.size} installed"
+          PspFolderSlot.SEPLUGINS -> if (isLinked) "${state.customSlotFileCounts[slot] ?: 0} file(s)" else "Default"
+        }
+        val slotIcon = when (slot) {
+          PspFolderSlot.MEMORY_STICK -> Icons.Default.Memory
+          PspFolderSlot.SAVEDATA -> Icons.Default.Save
+          PspFolderSlot.FIRMWARE -> Icons.Default.SystemUpdate
+          PspFolderSlot.SYSTEM -> Icons.Default.Settings
+          else -> Icons.Default.Folder
+        }
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = when {
+            isExplicit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+            isInherited -> MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
+            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+          },
+          border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            when {
+              isExplicit -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+              isInherited -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+              else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            },
+          ),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Icon(
+                imageVector = slotIcon,
+                contentDescription = null,
+                tint = if (isLinked) Color(0xFF64F4FF) else Color.White.copy(alpha = 0.78f),
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(Modifier.width(10.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Text(
+                    text = slot.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                  )
+                  Spacer(Modifier.width(6.dp))
+                  Text(
+                    text = itemCountLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF64F4FF),
+                  )
+                }
+                Text(
+                  text = when {
+                    isInherited && effectiveLabel != null -> "Via parent: $effectiveLabel • Tap to override"
+                    effectiveLabel != null -> "Selected: $effectiveLabel"
+                    slot.defaultMsPath.isEmpty() -> "Default: ms0:/ • ${slot.description}"
+                    else -> "Default: ms0:/${slot.defaultMsPath} • ${slot.description}"
+                  },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (isLinked) Color(0xFF64F4FF) else Color.White.copy(alpha = 0.65f),
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Button(
+                onClick = { onSelectFolderDir(slot) },
+                enabled = !state.isBusy,
+                modifier = Modifier
+                  .weight(1f)
+                  .height(48.dp)
+                  .testTag("select_folder_dir_${slot.name.lowercase()}"),
+              ) {
+                Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                  when {
+                    isExplicit -> "Change Directory"
+                    isInherited -> "Override Directory"
+                    else -> "Select Directory"
+                  },
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (isExplicit) {
+                OutlinedButton(
+                  onClick = { onClearFolderDir(slot) },
+                  enabled = !state.isBusy,
+                  modifier = Modifier
+                    .height(48.dp)
+                    .testTag("reset_folder_dir_${slot.name.lowercase()}"),
+                ) {
+                  Text("Reset")
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

@@ -15,10 +15,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.psp.ui.EmulatorScreen
@@ -29,6 +33,7 @@ import com.example.ui.theme.XmbPocketTheme
 
 class MainActivity : ComponentActivity() {
   private var xmbViewModel: XmbViewModel? = null
+  var requestFolderPicker: ((com.example.psp.xmb.PspFolderSlot) -> Unit)? = null
   private var lastAxisXDir: Int = 0
   private var lastAxisYDir: Int = 0
   private var lastAxisMoveMs: Long = 0L
@@ -166,7 +171,13 @@ class MainActivity : ComponentActivity() {
         if (items.isNotEmpty()) {
           val item = items[idx]
           if (item is com.example.psp.xmb.XmbItem.GameItem) vm.launchGame(item.game)
-          else vm.activateItem(item, {}, {}, {}, {}, {})
+          else if (item is com.example.psp.xmb.XmbItem.ActionItem && item.actionType == com.example.psp.xmb.XmbActionType.SELECT_FOLDER_DIR) {
+            val slot = item.folderSlot
+            val picker = requestFolderPicker
+            if (slot != null && picker != null) picker(slot) else vm.openFolderDirectories()
+          } else {
+            vm.activateItem(item, {}, {}, {}, {}, {})
+          }
         }
         return true
       }
@@ -275,6 +286,39 @@ fun XmbPocketApp(
     if (uri != null) vm.handleIconPackImport(uri)
   }
 
+  val context = androidx.compose.ui.platform.LocalContext.current
+  val selectFolderDirLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree(),
+  ) { treeUri ->
+    val slot = vm.pendingFolderSlot
+    vm.pendingFolderSlot = null
+    if (treeUri != null && slot != null) {
+      val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+      runCatching { context.contentResolver.takePersistableUriPermission(treeUri, flags) }
+        .onFailure {
+          runCatching {
+            context.contentResolver.takePersistableUriPermission(
+              treeUri,
+              android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+          }
+        }
+      vm.handleFolderDirectorySelected(slot, treeUri)
+    }
+  }
+
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner, vm) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        vm.triggerAutoScanIfEnabled()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
   LaunchedEffect(state.statusToast) {
     val msg = state.statusToast ?: return@LaunchedEffect
     snackbarHostState.showSnackbar(msg)
@@ -304,6 +348,17 @@ fun XmbPocketApp(
   }
   val launchImportIconPack = {
     importIconPackLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+  }
+  val launchSelectFolderDir: (com.example.psp.xmb.PspFolderSlot) -> Unit = { slot ->
+    vm.pendingFolderSlot = slot
+    selectFolderDirLauncher.launch(null)
+  }
+  DisposableEffect(context, launchSelectFolderDir) {
+    val act = context as? MainActivity
+    act?.requestFolderPicker = launchSelectFolderDir
+    onDispose {
+      if (act?.requestFolderPicker === launchSelectFolderDir) act.requestFolderPicker = null
+    }
   }
 
   Scaffold(
@@ -348,6 +403,7 @@ fun XmbPocketApp(
               onRequestImportMusic = launchImportMusic,
               onRequestImportVideo = launchImportVideo,
               onRequestExportTree = launchExportTree,
+              onRequestSelectFolderDir = launchSelectFolderDir,
             )
           },
           onActivateCurrent = {
@@ -357,6 +413,7 @@ fun XmbPocketApp(
               onRequestImportMusic = launchImportMusic,
               onRequestImportVideo = launchImportVideo,
               onRequestExportTree = launchExportTree,
+              onRequestSelectFolderDir = launchSelectFolderDir,
             )
           },
           onInspectGame = vm::inspectGame,
@@ -385,6 +442,11 @@ fun XmbPocketApp(
           onRebootVsh = vm::rebootVsh,
           onImportIconPack = launchImportIconPack,
           onClearIconPack = vm::clearCustomIconPack,
+          onSelectFolderDir = launchSelectFolderDir,
+          onClearFolderDir = vm::clearFolderDirectory,
+          onOpenFolderDirectories = vm::openFolderDirectories,
+          onToggleAutoScan = vm::toggleAutoScan,
+          onSyncAllFolders = vm::syncAllFoldersNow,
         )
       }
     }

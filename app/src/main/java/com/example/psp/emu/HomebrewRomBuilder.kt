@@ -196,8 +196,10 @@ object HomebrewRomBuilder {
   suspend fun installBuiltInHomebrews(manager: PspMemoryStickManager) = withContext(Dispatchers.IO) {
     manager.ensureMemoryStickStructure()
 
-    installPbp(
-      dir = File(manager.gameDir, "NEON_DRIFT"),
+    installFlatPbp(
+      gameDir = manager.gameDir,
+      fileName = "NEON_DRIFT.PBP",
+      legacyFolderName = "NEON_DRIFT",
       title = "Neon Drift: Starfighter",
       discId = "ULUS90001",
       accentColor = 0xFF39D9FF.toInt(),
@@ -206,8 +208,10 @@ object HomebrewRomBuilder {
       elfBytes = PspElfLoader.wrapMipsProgramAsElf(buildNeonDriftMips()),
     )
 
-    installPbp(
-      dir = File(manager.gameDir, "CYBER_PADDLE"),
+    installFlatPbp(
+      gameDir = manager.gameDir,
+      fileName = "CYBER_PADDLE.PBP",
+      legacyFolderName = "CYBER_PADDLE",
       title = "Cyber Paddle DX",
       discId = "ULUS90002",
       accentColor = 0xFF39D98A.toInt(),
@@ -216,8 +220,10 @@ object HomebrewRomBuilder {
       elfBytes = PspElfLoader.wrapMipsProgramAsElf(buildCyberPaddleMips()),
     )
 
-    installPbp(
-      dir = File(manager.gameDir, "WAVEBENCH"),
+    installFlatPbp(
+      gameDir = manager.gameDir,
+      fileName = "WAVEBENCH.PBP",
+      legacyFolderName = "WAVEBENCH",
       title = "WaveBench 64 Diagnostics",
       discId = "NPUH90003",
       accentColor = 0xFFD972FF.toInt(),
@@ -225,6 +231,45 @@ object HomebrewRomBuilder {
       badge = "TOOL",
       elfBytes = PspElfLoader.wrapMipsProgramAsElf(buildWaveBenchMips()),
     )
+  }
+
+  private fun installFlatPbp(
+    gameDir: File,
+    fileName: String,
+    legacyFolderName: String,
+    title: String,
+    discId: String,
+    accentColor: Int,
+    secondaryColor: Int,
+    badge: String,
+    elfBytes: ByteArray,
+    category: String = "MG",
+  ) {
+    val targetFile = File(gameDir, fileName)
+    // Remove legacy PSP subfolder layout so PSP games stay flat directly in ms0:/PSP/GAME/
+    val legacyDir = File(gameDir, legacyFolderName)
+    if (legacyDir.exists() && legacyDir.isDirectory) {
+      val legacyEboot = File(legacyDir, "EBOOT.PBP")
+      if (!targetFile.exists() && legacyEboot.exists() && legacyEboot.length() > 1024) {
+        legacyEboot.copyTo(targetFile, overwrite = true)
+      }
+      legacyDir.deleteRecursively()
+    }
+    if (targetFile.exists() && targetFile.length() > 1024) return
+
+    val sfo = SfoParser.build(
+      mapOf(
+        "TITLE" to title,
+        "DISC_ID" to discId,
+        "DISC_VERSION" to "1.00",
+        "PSP_SYSTEM_VER" to if (category == "ME") "PS1" else "6.61",
+        "CATEGORY" to category,
+      ),
+    )
+    val icon0 = renderIconPng(title, badge, accentColor, secondaryColor)
+    val pic1 = renderPic1Png(accentColor, secondaryColor)
+    val pbp = PbpParser.build(sfo, icon0, pic1, elfBytes)
+    targetFile.writeBytes(pbp)
   }
 
   private fun installPbp(

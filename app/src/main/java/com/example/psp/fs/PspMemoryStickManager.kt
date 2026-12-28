@@ -45,6 +45,8 @@ data class PspSaveEntry(
   val lastModified: Long,
   val hasStateSnapshot: Boolean,
   val iconPng: ByteArray? = null,
+  val isExternalSynced: Boolean = false,
+  val displayLocation: String = "ms0:/PSP/SAVEDATA/$folderName",
 )
 
 data class PspMediaEntry(
@@ -53,6 +55,7 @@ data class PspMediaEntry(
   val relativePath: String,
   val sizeBytes: Long,
   val lastModified: Long,
+  val contentUri: String? = null,
 )
 
 data class PspFolderNode(
@@ -116,6 +119,7 @@ class PspMemoryStickManager(private val context: Context) {
   val videoDir: File by lazy { File(pspDir, "VIDEO") }
   val isoDir: File by lazy { File(rootDir, "ISO") }
   val sepluginsDir: File by lazy { File(rootDir, "seplugins") }
+  val mountsDir: File by lazy { File(rootDir, "MOUNTS") }
 
   companion object {
     val STANDARD_PSP_FOLDERS = listOf(
@@ -134,6 +138,23 @@ class PspMemoryStickManager(private val context: Context) {
       "ISO",
       "seplugins",
     )
+
+    val FIRMWARE_FOLDER_NAMES = setOf(
+      "UPDATE",
+      "PROUPDATE",
+      "FASTRECOVERY",
+      "LMEUPDATE",
+      "ARK4",
+      "CUSTOM_FW",
+    )
+
+    fun isFirmwareFolderName(name: String): Boolean =
+      FIRMWARE_FOLDER_NAMES.contains(name.uppercase())
+
+    fun isPs1EntryFormat(format: PspGameFormat): Boolean =
+      format == PspGameFormat.PS1_BIN ||
+        format == PspGameFormat.PS1_PBP ||
+        format == PspGameFormat.PSX_EXE
   }
 
   fun ensureMemoryStickStructure() {
@@ -162,9 +183,17 @@ class PspMemoryStickManager(private val context: Context) {
         """.trimIndent(),
       )
     }
-    val pluginsFile = File(sepluginsDir, "vsh.txt")
-    if (!pluginsFile.exists()) {
-      pluginsFile.writeText("# ms0:/seplugins/vsh.txt - XMB plugins registry\n")
+    val vshFile = File(sepluginsDir, "vsh.txt")
+    if (!vshFile.exists()) {
+      vshFile.writeText("# ms0:/seplugins/vsh.txt - XMB plugins registry\n")
+    }
+    val gamePluginsFile = File(sepluginsDir, "game.txt")
+    if (!gamePluginsFile.exists()) {
+      gamePluginsFile.writeText("# ms0:/seplugins/game.txt - PSP game plugins registry\n")
+    }
+    val popsPluginsFile = File(sepluginsDir, "pops.txt")
+    if (!popsPluginsFile.exists()) {
+      popsPluginsFile.writeText("# ms0:/seplugins/pops.txt - PS1/POPS plugins registry\n")
     }
   }
 
@@ -191,130 +220,179 @@ class PspMemoryStickManager(private val context: Context) {
     true
   }
 
+  private fun isPs1PbpFile(file: File): Boolean {
+    val parsed = PbpParser.parse(file, includeDataPsp = false)?.first ?: return false
+    val sfo = parsed.paramSfo?.let { SfoParser.parse(it) }
+    return sfo?.category.equals("ME", ignoreCase = true) ||
+      PsxDiscReader.isPs1DataPsar(file, parsed.dataPsarOffset)
+  }
+
+  private fun migrateFlatPspGamesInGameDir() {
+    gameDir.listFiles()?.filter { it.isDirectory }?.forEach { subDir ->
+      if (isFirmwareFolderName(subDir.name)) return@forEach
+      val children = subDir.listFiles()?.filter { it.isFile } ?: return@forEach
+      if (children.isEmpty()) {
+        subDir.delete()
+        return@forEach
+      }
+      // Leave PS1 game folders (.bin/.img/.cue/.exe) and PS1-to-PSP conversion folders untouched
+      val hasPs1Asset = children.any { file ->
+        val lower = file.name.lowercase()
+        lower.endsWith(".bin") ||
+          lower.endsWith(".img") ||
+          lower.endsWith(".cue") ||
+          lower.endsWith(".exe") ||
+          (lower.endsWith(".pbp") && isPs1PbpFile(file))
+      }
+      if (hasPs1Asset) return@forEach
+
+      // Move any native PSP game file flat into ms0:/PSP/GAME/ and remove the empty subfolder
+      val pspFiles = children.filter { file ->
+        val lower = file.name.lowercase()
+        lower.endsWith(".pbp") || lower.endsWith(".elf") || lower.endsWith(".iso") || lower.endsWith(".cso")
+      }
+      if (pspFiles.isNotEmpty() && pspFiles.size == children.size) {
+        var movedAll = true
+        for (src in pspFiles) {
+          val ext = src.extension.ifBlank { "pbp" }.uppercase()
+          val baseName = if (src.name.equals("EBOOT.PBP", true)) {
+            "${subDir.name}.$ext"
+          } else {
+            src.name
+          }
+          var dest = File(gameDir, baseName)
+          var counter = 1
+          while (dest.exists() && dest.absolutePath != src.absolutePath) {
+            dest = File(gameDir, "${baseName.substringBeforeLast('.')}_$counter.$ext")
+            counter++
+          }
+          if (!src.renameTo(dest)) {
+            movedAll = try {
+              src.copyTo(dest, overwrite = true)
+              src.delete()
+            } catch (_: Exception) {
+              false
+            }
+          }
+        }
+        if (movedAll && subDir.listFiles().isNullOrEmpty()) {
+          subDir.delete()
+        }
+      }
+    }
+  }
+
+  private fun inspectLocalGameFile(file: File, relPath: String, id: String): PspGameEntry? {
+    val lower = file.name.lowercase()
+    return when {
+      lower.endsWith(".pbp") -> parsePbpEntry(file, relPath, id)
+      lower.endsWith(".iso") || lower.endsWith(".cso") -> {
+        val format = if (lower.endsWith(".cso")) PspGameFormat.CSO else PspGameFormat.ISO
+        val discInfo = IsoCsoReader.inspectDisc(file)
+        val meta = discInfo?.metadata
+        if (meta != null || discInfo != null) {
+          PspGameEntry(
+            id = file.nameWithoutExtension,
+            title = meta?.title ?: file.nameWithoutExtension,
+            discId = meta?.discId ?: "DISC_IMAGE",
+            version = meta?.discVersion ?: "1.00",
+            systemVersion = meta?.systemVersion ?: "6.61",
+            format = format,
+            filePath = file.absolutePath,
+            relativePath = relPath,
+            sizeBytes = file.length(),
+            iconPng = discInfo.icon0Png,
+            pic1Png = discInfo.pic1Png,
+            isEncryptedPrx = discInfo.isEncryptedPrx,
+            isoEntries = discInfo.rootEntries,
+          )
+        } else {
+          val psxInfo = PsxDiscReader.inspectBinOrImg(file)
+          PspGameEntry(
+            id = file.nameWithoutExtension,
+            title = psxInfo.title,
+            discId = psxInfo.discId,
+            version = "1.00",
+            systemVersion = "PS1",
+            format = PspGameFormat.PS1_BIN,
+            filePath = file.absolutePath,
+            relativePath = relPath,
+            sizeBytes = file.length(),
+            isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
+          )
+        }
+      }
+      lower.endsWith(".bin") || lower.endsWith(".img") || lower.endsWith(".exe") -> {
+        val psxInfo = PsxDiscReader.inspectBinOrImg(file)
+        PspGameEntry(
+          id = file.nameWithoutExtension,
+          title = psxInfo.title,
+          discId = psxInfo.discId,
+          version = "1.00",
+          systemVersion = "PS1",
+          format = if (psxInfo.isPsxExeDirect) PspGameFormat.PSX_EXE else PspGameFormat.PS1_BIN,
+          filePath = file.absolutePath,
+          relativePath = relPath,
+          sizeBytes = file.length(),
+          isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
+        )
+      }
+      lower.endsWith(".elf") -> PspGameEntry(
+        id = id,
+        title = file.nameWithoutExtension.replace('_', ' '),
+        discId = file.nameWithoutExtension.take(9).uppercase(),
+        version = "1.00",
+        systemVersion = "6.61",
+        format = PspGameFormat.ELF,
+        filePath = file.absolutePath,
+        relativePath = relPath,
+        sizeBytes = file.length(),
+      )
+      else -> null
+    }
+  }
+
   suspend fun scanGames(): List<PspGameEntry> = withContext(Dispatchers.IO) {
     ensureMemoryStickStructure()
+    migrateFlatPspGamesInGameDir()
     val results = mutableListOf<PspGameEntry>()
 
-    // 1. Scan ms0:/PSP/GAME/<SUBFOLDER>/EBOOT.PBP or .elf/.pbp
+    // 1. Scan ms0:/PSP/GAME/:
+    //    - PSP games sit FLAT directly inside ms0:/PSP/GAME/ (no subfolders)
+    //    - Subfolders inside ms0:/PSP/GAME/ are strictly for PS1 games, PS1-to-PSP conversions, and firmware updaters
     gameDir.listFiles()?.sortedBy { it.name }?.forEach { entry ->
       if (entry.isDirectory) {
+        val isFwFolder = isFirmwareFolderName(entry.name)
         val eboot = File(entry, "EBOOT.PBP")
         if (eboot.exists() && eboot.isFile) {
-          parsePbpEntry(eboot, "ms0:/PSP/GAME/${entry.name}/EBOOT.PBP", entry.name)?.let {
-            results.add(it)
+          parsePbpEntry(eboot, "ms0:/PSP/GAME/${entry.name}/EBOOT.PBP", entry.name)?.let { parsed ->
+            if (isFwFolder || isPs1EntryFormat(parsed.format)) {
+              results.add(parsed)
+            }
           }
         } else {
           entry.listFiles()?.firstOrNull {
-            it.isFile && (it.name.endsWith(".pbp", true) || it.name.endsWith(".elf", true) || it.name.endsWith(".exe", true))
+            it.isFile && (it.name.endsWith(".pbp", true) || it.name.endsWith(".bin", true) || it.name.endsWith(".img", true) || it.name.endsWith(".exe", true) || (isFwFolder && it.name.endsWith(".elf", true)))
           }?.let { binFile ->
-            when {
-              binFile.name.endsWith(".pbp", true) -> {
-                parsePbpEntry(binFile, "ms0:/PSP/GAME/${entry.name}/${binFile.name}", entry.name)?.let {
-                  results.add(it)
-                }
-              }
-              binFile.name.endsWith(".exe", true) -> {
-                results.add(
-                  PspGameEntry(
-                    id = entry.name,
-                    title = "PS1: ${entry.name.replace('_', ' ')}",
-                    discId = "PSX_EXE",
-                    version = "1.00",
-                    systemVersion = "PS1",
-                    format = PspGameFormat.PSX_EXE,
-                    filePath = binFile.absolutePath,
-                    relativePath = "ms0:/PSP/GAME/${entry.name}/${binFile.name}",
-                    sizeBytes = binFile.length(),
-                  ),
-                )
-              }
-              else -> {
-                results.add(
-                  PspGameEntry(
-                    id = entry.name,
-                    title = entry.name.replace('_', ' '),
-                    discId = entry.name.take(9).uppercase(),
-                    version = "1.00",
-                    systemVersion = "6.61",
-                    format = PspGameFormat.ELF,
-                    filePath = binFile.absolutePath,
-                    relativePath = "ms0:/PSP/GAME/${entry.name}/${binFile.name}",
-                    sizeBytes = binFile.length(),
-                  ),
-                )
+            inspectLocalGameFile(binFile, "ms0:/PSP/GAME/${entry.name}/${binFile.name}", entry.name)?.let { parsed ->
+              if (isFwFolder || isPs1EntryFormat(parsed.format)) {
+                results.add(parsed)
               }
             }
           }
         }
-      } else if (entry.isFile && entry.name.endsWith(".pbp", true)) {
-        parsePbpEntry(entry, "ms0:/PSP/GAME/${entry.name}", entry.nameWithoutExtension)?.let {
+      } else if (entry.isFile) {
+        inspectLocalGameFile(entry, "ms0:/PSP/GAME/${entry.name}", entry.nameWithoutExtension)?.let {
           results.add(it)
         }
       }
     }
 
-    // 2. Scan ms0:/ISO/*.iso, *.cso, *.bin, *.img, *.exe (PSP + PS1 images)
+    // 2. Scan legacy ms0:/ISO/ flat files (no per-game subfolders)
     isoDir.listFiles()?.sortedBy { it.name }?.forEach { file ->
       if (!file.isFile) return@forEach
-      val lower = file.name.lowercase()
-      when {
-        lower.endsWith(".iso") || lower.endsWith(".cso") -> {
-          val format = if (lower.endsWith(".cso")) PspGameFormat.CSO else PspGameFormat.ISO
-          val discInfo = IsoCsoReader.inspectDisc(file)
-          val meta = discInfo?.metadata
-          if (meta != null || discInfo != null) {
-            results.add(
-              PspGameEntry(
-                id = file.nameWithoutExtension,
-                title = meta?.title ?: file.nameWithoutExtension,
-                discId = meta?.discId ?: "DISC_IMAGE",
-                version = meta?.discVersion ?: "1.00",
-                systemVersion = meta?.systemVersion ?: "6.61",
-                format = format,
-                filePath = file.absolutePath,
-                relativePath = "ms0:/ISO/${file.name}",
-                sizeBytes = file.length(),
-                iconPng = discInfo.icon0Png,
-                pic1Png = discInfo.pic1Png,
-                isEncryptedPrx = discInfo.isEncryptedPrx,
-                isoEntries = discInfo.rootEntries,
-              ),
-            )
-          } else {
-            val psxInfo = PsxDiscReader.inspectBinOrImg(file)
-            results.add(
-              PspGameEntry(
-                id = file.nameWithoutExtension,
-                title = psxInfo.title,
-                discId = psxInfo.discId,
-                version = "1.00",
-                systemVersion = "PS1",
-                format = PspGameFormat.PS1_BIN,
-                filePath = file.absolutePath,
-                relativePath = "ms0:/ISO/${file.name}",
-                sizeBytes = file.length(),
-                isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
-              ),
-            )
-          }
-        }
-        lower.endsWith(".bin") || lower.endsWith(".img") || lower.endsWith(".exe") -> {
-          val psxInfo = PsxDiscReader.inspectBinOrImg(file)
-          results.add(
-            PspGameEntry(
-              id = file.nameWithoutExtension,
-              title = psxInfo.title,
-              discId = psxInfo.discId,
-              version = "1.00",
-              systemVersion = "PS1",
-              format = if (psxInfo.isPsxExeDirect) PspGameFormat.PSX_EXE else PspGameFormat.PS1_BIN,
-              filePath = file.absolutePath,
-              relativePath = "ms0:/ISO/${file.name}",
-              sizeBytes = file.length(),
-              isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
-            ),
-          )
-        }
+      inspectLocalGameFile(file, "ms0:/ISO/${file.name}", file.nameWithoutExtension)?.let {
+        results.add(it)
       }
     }
 
@@ -404,60 +482,130 @@ class PspMemoryStickManager(private val context: Context) {
     } ?: emptyList()
   }
 
-  suspend fun importGameFromUri(uri: Uri): Result<PspGameEntry> = withContext(Dispatchers.IO) {
+  suspend fun importGameFromUri(
+    uri: Uri,
+    customGameTreeUri: Uri? = null,
+    customGameLabel: String? = null,
+    subPath: String? = null,
+  ): Result<PspGameEntry> = withContext(Dispatchers.IO) {
     runCatching {
       ensureMemoryStickStructure()
       val fileName = resolveFileName(uri) ?: "imported_game.iso"
       val lower = fileName.lowercase()
+      val safeBaseName = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "GAME" }
       val targetFile: File
-      when {
-        lower.endsWith(".iso") || lower.endsWith(".cso") || lower.endsWith(".bin") || lower.endsWith(".img") || lower.endsWith(".cue") -> {
-          targetFile = File(isoDir, fileName)
-        }
-        lower.endsWith(".pbp") -> {
-          val folderName = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "HOMEBREW" }
-          val subDir = File(gameDir, folderName)
-          subDir.mkdirs()
-          targetFile = File(subDir, "EBOOT.PBP")
-        }
-        lower.endsWith(".elf") || lower.endsWith(".exe") -> {
-          val folderName = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "MIPS_APP" }
-          val subDir = File(gameDir, folderName)
-          subDir.mkdirs()
-          targetFile = File(subDir, fileName)
-        }
-        else -> {
-          // Inspect magic header if extension wasn't preserved
-          val magic = ByteArray(8)
-          context.contentResolver.openInputStream(uri)?.use { it.read(magic) }
-          val isPbp = magic[0] == 0.toByte() && magic[1] == 'P'.code.toByte() && magic[2] == 'B'.code.toByte() && magic[3] == 'P'.code.toByte()
-          val isElf = magic[0] == 0x7F.toByte() && magic[1] == 'E'.code.toByte() && magic[2] == 'L'.code.toByte() && magic[3] == 'F'.code.toByte()
-          val isPsxExe = String(magic).startsWith("PS-X EXE")
-          if (isPbp || isElf || isPsxExe) {
-            val folderName = fileName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "HOMEBREW" }
+      var remoteSubDir: String? = null
+      var remoteFileName = fileName
+
+      // Write to a temp file first so we can inspect PBP/magic headers before deciding flat vs subfolder
+      val tempFile = File(context.cacheDir, "import_${System.currentTimeMillis()}.tmp")
+      try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+          FileOutputStream(tempFile).use { output ->
+            input.copyTo(output, bufferSize = 64 * 1024)
+          }
+        } ?: error("Could not open selected file")
+
+        val magic = ByteArray(8)
+        tempFile.inputStream().use { it.read(magic) }
+        val isPbp = lower.endsWith(".pbp") ||
+          (magic[0] == 0.toByte() && magic[1] == 'P'.code.toByte() && magic[2] == 'B'.code.toByte() && magic[3] == 'P'.code.toByte())
+        val isElf = lower.endsWith(".elf") ||
+          (magic[0] == 0x7F.toByte() && magic[1] == 'E'.code.toByte() && magic[2] == 'L'.code.toByte() && magic[3] == 'F'.code.toByte())
+        val isPsxExe = lower.endsWith(".exe") || String(magic).startsWith("PS-X EXE")
+        val isPs1Disc = lower.endsWith(".bin") || lower.endsWith(".img") || lower.endsWith(".cue")
+
+        when {
+          isPs1Disc || isPsxExe -> {
+            // PS1 games ALWAYS get their own subfolder inside ms0:/PSP/GAME/
+            val folderName = safeBaseName
             val subDir = File(gameDir, folderName)
             subDir.mkdirs()
-            val extName = when {
-              isPbp -> "EBOOT.PBP"
-              isPsxExe -> "$folderName.exe"
-              else -> "$folderName.elf"
+            val finalName = if (isPsxExe && !lower.endsWith(".exe")) "$folderName.exe" else fileName
+            targetFile = File(subDir, finalName)
+            remoteSubDir = folderName
+            remoteFileName = finalName
+          }
+          isPbp -> {
+            val isPs1Conversion = isPs1PbpFile(tempFile)
+            if (isPs1Conversion) {
+              // PS1-to-PSP conversion games ALWAYS get their own subfolder inside ms0:/PSP/GAME/
+              val parsed = PbpParser.parse(tempFile, includeDataPsp = false)?.first
+              val sfo = parsed?.paramSfo?.let { SfoParser.parse(it) }
+              val folderName = (sfo?.discId?.takeIf { it.isNotBlank() } ?: safeBaseName)
+                .replace(Regex("[^A-Za-z0-9_-]"), "_")
+                .take(24)
+                .ifBlank { "PS1_GAME" }
+              val subDir = File(gameDir, folderName)
+              subDir.mkdirs()
+              targetFile = File(subDir, "EBOOT.PBP")
+              remoteSubDir = folderName
+              remoteFileName = "EBOOT.PBP"
+            } else {
+              // Native PSP .PBP games sit FLAT directly inside ms0:/PSP/GAME/ with NO subfolder
+              val parsed = PbpParser.parse(tempFile, includeDataPsp = false)?.first
+              val sfo = parsed?.paramSfo?.let { SfoParser.parse(it) }
+              val flatBase = if (fileName.equals("EBOOT.PBP", true)) {
+                (sfo?.discId?.takeIf { it.isNotBlank() }
+                  ?: sfo?.title?.replace(Regex("[^A-Za-z0-9_-]"), "_")?.take(24)
+                  ?: "PSP_GAME_${System.currentTimeMillis() % 10000}")
+              } else {
+                safeBaseName
+              }
+              val flatName = "$flatBase.pbp"
+              targetFile = File(gameDir, flatName)
+              remoteFileName = flatName
             }
-            targetFile = File(subDir, extName)
+          }
+          isElf -> {
+            // Native PSP .ELF games sit FLAT directly inside ms0:/PSP/GAME/ with NO subfolder
+            val flatName = if (lower.endsWith(".elf")) fileName else "$safeBaseName.elf"
+            targetFile = File(gameDir, flatName)
+            remoteFileName = flatName
+          }
+          else -> {
+            // PSP .ISO / .CSO games sit FLAT directly inside ms0:/PSP/GAME/ with NO subfolder
+            val flatName = when {
+              lower.endsWith(".iso") || lower.endsWith(".cso") -> fileName
+              else -> "$safeBaseName.iso"
+            }
+            targetFile = File(gameDir, flatName)
+            remoteFileName = flatName
+          }
+        }
+
+        if (!tempFile.renameTo(targetFile)) {
+          tempFile.copyTo(targetFile, overwrite = true)
+          tempFile.delete()
+        }
+      } finally {
+        if (tempFile.exists()) tempFile.delete()
+      }
+
+      // Also save imported game into the user's selected unified Game folder if configured
+      var mirroredRelPath: String? = null
+      if (customGameTreeUri != null) {
+        val baseDocUri = ensureSubdirUriInTree(customGameTreeUri, subPath)
+        if (baseDocUri != null) {
+          val destParent = if (remoteSubDir != null) {
+            findOrCreateDirInTree(customGameTreeUri, baseDocUri, remoteSubDir) ?: baseDocUri
           } else {
-            targetFile = File(isoDir, if (lower.endsWith(".cso")) fileName else "$fileName.iso")
+            baseDocUri
+          }
+          val wrote = writeFileToTree(customGameTreeUri, destParent, targetFile, remoteFileName)
+          if (wrote) {
+            val baseLabel = customGameLabel ?: formatTreeUriLabel(customGameTreeUri)
+            mirroredRelPath = if (remoteSubDir != null) "$baseLabel/$remoteSubDir/$remoteFileName" else "$baseLabel/$remoteFileName"
           }
         }
       }
 
-      context.contentResolver.openInputStream(uri)?.use { input ->
-        FileOutputStream(targetFile).use { output ->
-          input.copyTo(output, bufferSize = 64 * 1024)
-        }
-      } ?: error("Could not open selected file")
-
       val scanned = scanGames()
-      scanned.firstOrNull { it.filePath == targetFile.absolutePath }
-        ?: PspGameEntry(
+      val matched = scanned.firstOrNull { it.filePath == targetFile.absolutePath }
+      if (matched != null) {
+        if (mirroredRelPath != null) matched.copy(relativePath = mirroredRelPath) else matched
+      } else {
+        PspGameEntry(
           id = targetFile.nameWithoutExtension,
           title = fileName,
           discId = "IMPORTED",
@@ -472,9 +620,10 @@ class PspMemoryStickManager(private val context: Context) {
             else -> PspGameFormat.ISO
           },
           filePath = targetFile.absolutePath,
-          relativePath = targetFile.relativeTo(rootDir).path,
+          relativePath = mirroredRelPath ?: targetFile.relativeTo(rootDir).path,
           sizeBytes = targetFile.length(),
         )
+      }
     }
   }
 
@@ -492,52 +641,133 @@ class PspMemoryStickManager(private val context: Context) {
     }
   }
 
-  suspend fun saveStateSnapshot(game: PspGameEntry, stateBytes: ByteArray, screenshotPng: ByteArray?): PspSaveEntry =
-    withContext(Dispatchers.IO) {
-      ensureMemoryStickStructure()
-      val folderName = "${game.discId}_STATE0".replace(Regex("[^A-Za-z0-9_-]"), "_")
-      val saveFolder = File(savedataDir, folderName)
-      saveFolder.mkdirs()
+  suspend fun saveStateSnapshot(
+    game: PspGameEntry,
+    stateBytes: ByteArray,
+    screenshotPng: ByteArray?,
+    customSaveTreeUri: Uri? = null,
+    customSaveLabel: String? = null,
+    subPath: String? = null,
+  ): PspSaveEntry = withContext(Dispatchers.IO) {
+    ensureMemoryStickStructure()
+    val folderName = "${game.discId}_STATE0".replace(Regex("[^A-Za-z0-9_-]"), "_")
+    val saveFolder = File(savedataDir, folderName)
+    saveFolder.mkdirs()
 
-      val sfoBytes = SfoParser.build(
-        mapOf(
-          "TITLE" to game.title,
-          "SAVEDATA_DIRECTORY" to folderName,
-          "SAVEDATA_DETAIL" to "Emulator Snapshot • ${game.discId}",
-          "CATEGORY" to "MS",
-        ),
-      )
-      File(saveFolder, "PARAM.SFO").writeBytes(sfoBytes)
-      File(saveFolder, "STATE0.BIN").writeBytes(stateBytes)
-      val iconBytes = screenshotPng ?: game.iconPng
-      if (iconBytes != null) {
-        File(saveFolder, "ICON0.PNG").writeBytes(iconBytes)
-      }
-      PspSaveEntry(
-        folderName = folderName,
-        title = game.title,
-        detail = "Emulator Snapshot • ${game.discId}",
-        folderPath = saveFolder.absolutePath,
-        totalBytes = saveFolder.walkTopDown().filter { it.isFile }.sumOf { it.length() },
-        lastModified = System.currentTimeMillis(),
-        hasStateSnapshot = true,
-        iconPng = iconBytes,
-      )
+    val detail = "Save Snapshot • ${game.discId} (${game.format.name})"
+    val sfoBytes = SfoParser.build(
+      mapOf(
+        "TITLE" to game.title,
+        "SAVEDATA_DIRECTORY" to folderName,
+        "SAVEDATA_DETAIL" to detail,
+        "CATEGORY" to "MS",
+      ),
+    )
+    val dataBinBytes = buildString {
+      appendLine("AETHERPSX_PSP_SAVE=1")
+      appendLine("DISC_ID=${game.discId}")
+      appendLine("TITLE=${game.title}")
+      appendLine("FORMAT=${game.format.name}")
+      appendLine("STATE_BYTES=${stateBytes.size}")
+      appendLine("SAVED_AT_MS=${System.currentTimeMillis()}")
+    }.toByteArray()
+
+    File(saveFolder, "PARAM.SFO").writeBytes(sfoBytes)
+    File(saveFolder, "STATE0.BIN").writeBytes(stateBytes)
+    File(saveFolder, "DATA.BIN").writeBytes(dataBinBytes)
+    val iconBytes = screenshotPng ?: game.iconPng
+    if (iconBytes != null) {
+      File(saveFolder, "ICON0.PNG").writeBytes(iconBytes)
     }
 
-  suspend fun loadStateSnapshot(discId: String): ByteArray? = withContext(Dispatchers.IO) {
+    var syncedToExternal = false
+    var displayLoc = "ms0:/PSP/SAVEDATA/$folderName"
+    if (customSaveTreeUri != null) {
+      syncedToExternal = writeSaveFolderFilesToTree(
+        treeUri = customSaveTreeUri,
+        folderName = folderName,
+        sfoBytes = sfoBytes,
+        stateBytes = stateBytes,
+        dataBinBytes = dataBinBytes,
+        iconBytes = iconBytes,
+        subPath = subPath,
+      )
+      if (syncedToExternal) {
+        displayLoc = "${customSaveLabel ?: formatTreeUriLabel(customSaveTreeUri)}/$folderName"
+      }
+    }
+
+    PspSaveEntry(
+      folderName = folderName,
+      title = game.title,
+      detail = detail,
+      folderPath = if (syncedToExternal) displayLoc else saveFolder.absolutePath,
+      totalBytes = saveFolder.walkTopDown().filter { it.isFile }.sumOf { it.length() },
+      lastModified = System.currentTimeMillis(),
+      hasStateSnapshot = true,
+      iconPng = iconBytes,
+      isExternalSynced = syncedToExternal,
+      displayLocation = displayLoc,
+    )
+  }
+
+  suspend fun loadStateSnapshot(
+    discId: String,
+    customSaveTreeUri: Uri? = null,
+    subPath: String? = null,
+  ): ByteArray? = withContext(Dispatchers.IO) {
     val folderName = "${discId}_STATE0".replace(Regex("[^A-Za-z0-9_-]"), "_")
+    if (customSaveTreeUri != null) {
+      val externalBytes = readSaveStateFromTree(customSaveTreeUri, folderName, subPath)
+      if (externalBytes != null) return@withContext externalBytes
+    }
     val stateFile = File(File(savedataDir, folderName), "STATE0.BIN")
     if (stateFile.exists()) stateFile.readBytes() else null
   }
 
-  suspend fun deleteSave(folderName: String): Boolean = withContext(Dispatchers.IO) {
+  suspend fun deleteSave(
+    folderName: String,
+    customSaveTreeUri: Uri? = null,
+    subPath: String? = null,
+  ): Boolean = withContext(Dispatchers.IO) {
+    var deletedAny = false
+    if (customSaveTreeUri != null) {
+      deletedAny = deleteChildInTree(customSaveTreeUri, folderName, subPath) || deletedAny
+    }
     val target = File(savedataDir, folderName)
     if (target.exists() && target.parentFile == savedataDir) {
-      target.deleteRecursively()
-    } else {
-      false
+      deletedAny = target.deleteRecursively() || deletedAny
     }
+    deletedAny
+  }
+
+  suspend fun syncAllSavesToTree(treeUri: Uri, subPath: String? = null): Result<Int> = withContext(Dispatchers.IO) {
+    runCatching {
+      ensureMemoryStickStructure()
+      val baseUri = ensureSubdirUriInTree(treeUri, subPath) ?: return@runCatching 0
+      var syncedFolders = 0
+      savedataDir.listFiles()?.filter { it.isDirectory }?.forEach { folder ->
+        val remoteDir = findOrCreateDirInTree(treeUri, baseUri, folder.name) ?: return@forEach
+        var anyFile = false
+        folder.listFiles()?.filter { it.isFile }?.forEach { f ->
+          if (writeFileToTree(treeUri, remoteDir, f, f.name)) {
+            anyFile = true
+          }
+        }
+        if (anyFile) syncedFolders++
+      }
+      syncedFolders
+    }
+  }
+
+  suspend fun writeScreenshotToTree(
+    treeUri: Uri,
+    fileName: String,
+    pngBytes: ByteArray,
+    subPath: String? = null,
+  ): Boolean = withContext(Dispatchers.IO) {
+    val baseUri = ensureSubdirUriInTree(treeUri, subPath) ?: return@withContext false
+    writeBytesToTree(treeUri, baseUri, fileName, "image/png", pngBytes)
   }
 
   /**
@@ -1024,6 +1254,649 @@ class PspMemoryStickManager(private val context: Context) {
   suspend fun clearCustomIconPack() = withContext(Dispatchers.IO) {
     if (iconPackDir.exists()) iconPackDir.deleteRecursively()
     iconPackDir.mkdirs()
+  }
+
+  fun formatTreeUriLabel(treeUri: Uri): String {
+    return try {
+      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+      when {
+        docId.startsWith("primary:") -> {
+          val sub = docId.removePrefix("primary:").trim('/')
+          if (sub.isEmpty()) "Internal/" else "Internal/$sub"
+        }
+        docId.contains(':') -> {
+          val vol = docId.substringBefore(':')
+          val sub = docId.substringAfter(':').trim('/')
+          if (sub.isEmpty()) "$vol/" else "$vol/$sub"
+        }
+        else -> docId.ifBlank { treeUri.lastPathSegment ?: "Selected Folder" }
+      }
+    } catch (_: Exception) {
+      treeUri.lastPathSegment?.substringAfterLast('/') ?: "Selected Folder"
+    }
+  }
+
+  suspend fun writeFolderDirsManifest(
+    dirs: Map<com.example.psp.xmb.PspFolderSlot, String>,
+    labels: Map<com.example.psp.xmb.PspFolderSlot, String>,
+  ) = withContext(Dispatchers.IO) {
+    ensureMemoryStickStructure()
+    val text = buildString {
+      appendLine("# AetherPSX Per-Folder Directory Mapping")
+      com.example.psp.xmb.PspFolderSlot.entries.forEach { slot ->
+        val uri = dirs[slot]
+        val lbl = labels[slot]
+        if (!uri.isNullOrBlank()) {
+          appendLine("${slot.name}_URI=$uri")
+          appendLine("${slot.name}_LABEL=${lbl ?: uri}")
+        } else {
+          appendLine("${slot.name}_DEFAULT=ms0:/${slot.defaultMsPath}")
+        }
+      }
+    }
+    File(systemDir, "FOLDER_DIRS.CFG").writeText(text)
+  }
+
+  suspend fun ensureRealPspHierarchyInTree(
+    treeUri: Uri,
+    isPspFolderAlready: Boolean,
+  ): Result<Int> = withContext(Dispatchers.IO) {
+    runCatching {
+      val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+      val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+      val foldersToCreate = if (isPspFolderAlready) {
+        listOf("GAME", "SAVEDATA", "PHOTO", "MUSIC", "VIDEO", "COMMON", "THEME", "THEME/ICONS", "SYSTEM", "SYSTEM/FIRMWARE")
+      } else {
+        listOf(
+          "PSP",
+          "PSP/GAME",
+          "PSP/SAVEDATA",
+          "PSP/PHOTO",
+          "PSP/MUSIC",
+          "PSP/VIDEO",
+          "PSP/COMMON",
+          "PSP/THEME",
+          "PSP/THEME/ICONS",
+          "PSP/SYSTEM",
+          "PSP/SYSTEM/FIRMWARE",
+          "seplugins",
+        )
+      }
+      var createdOrVerified = 0
+      foldersToCreate.forEach { rel ->
+        var parentUri = rootDocUri
+        var ok = true
+        rel.split('/').forEach { segment ->
+          val next = findOrCreateDirInTree(treeUri, parentUri, segment)
+          if (next == null) {
+            ok = false
+            return@forEach
+          }
+          parentUri = next
+        }
+        if (ok) createdOrVerified++
+      }
+      if (!isPspFolderAlready) {
+        writeBytesToTree(treeUri, rootDocUri, "MEMSTICK.IND", "application/octet-stream", byteArrayOf(0x01, 0x00, 0x50, 0x53, 0x50, 0x4D, 0x53, 0x00))
+        writeBytesToTree(treeUri, rootDocUri, "MSTK_PRO.IND", "application/octet-stream", byteArrayOf(0x02, 0x00, 0x50, 0x52, 0x4F, 0x44, 0x55, 0x4F))
+      }
+      createdOrVerified
+    }
+  }
+
+  private fun resolveSubdirDocIdInTree(treeUri: Uri, subPath: String?): String? {
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    if (subPath.isNullOrBlank()) return rootDocId
+    var curUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+    for (seg in subPath.trim('/').split('/').filter { it.isNotBlank() }) {
+      val nextUri = findChildDocUri(treeUri, curUri, seg) ?: return null
+      curUri = nextUri
+    }
+    return DocumentsContract.getDocumentId(curUri)
+  }
+
+  suspend fun scanMediaFromTree(
+    treeUri: Uri,
+    folderLabel: String,
+    extensions: Set<String>?,
+    subPath: String? = null,
+  ): List<PspMediaEntry> = withContext(Dispatchers.IO) {
+    val results = mutableListOf<PspMediaEntry>()
+    val resolver = context.contentResolver
+    try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return@withContext emptyList()
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, startDocId)
+      resolver.query(
+        childrenUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+          DocumentsContract.Document.COLUMN_SIZE,
+          DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          val docId = cursor.getString(0) ?: continue
+          val name = cursor.getString(1) ?: continue
+          val mime = cursor.getString(2) ?: ""
+          val size = cursor.getLong(3)
+          val lastMod = cursor.getLong(4)
+          if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+          if (extensions != null) {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext !in extensions) continue
+          }
+          val itemUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+          results.add(
+            PspMediaEntry(
+              name = name,
+              filePath = itemUri.toString(),
+              relativePath = "$folderLabel/$name",
+              sizeBytes = size,
+              lastModified = lastMod,
+              contentUri = itemUri.toString(),
+            ),
+          )
+        }
+      }
+    } catch (_: Exception) {
+    }
+    results.sortedByDescending { it.lastModified }
+  }
+
+  suspend fun clearMountForSlot(slot: com.example.psp.xmb.PspFolderSlot) = withContext(Dispatchers.IO) {
+    val dir = File(mountsDir, slot.name)
+    if (dir.exists()) dir.deleteRecursively()
+  }
+
+  suspend fun scanGamesFromTree(
+    slot: com.example.psp.xmb.PspFolderSlot,
+    treeUri: Uri,
+    folderLabel: String,
+    subPath: String? = null,
+  ): List<PspGameEntry> = withContext(Dispatchers.IO) {
+    val mountRoot = File(mountsDir, slot.name)
+    mountRoot.mkdirs()
+    val resolver = context.contentResolver
+    // Unified Game folder supports all PSP, PS1, and PS1-to-PSP formats
+    val allowedExts = setOf("pbp", "elf", "exe", "iso", "cso", "bin", "img")
+
+    val seenPaths = mutableSetOf<String>()
+    val entries = mutableListOf<PspGameEntry>()
+
+    fun syncDocFile(docId: String, name: String, size: Long, subSegments: List<String>): File? {
+      val ext = name.substringAfterLast('.', "").lowercase()
+      if (ext !in allowedExts) return null
+      var destDir = mountRoot
+      subSegments.forEach { seg ->
+        val safeSeg = seg.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "sub" }
+        destDir = File(destDir, safeSeg)
+      }
+      destDir.mkdirs()
+      val safeName = name.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+      val dest = File(destDir, safeName)
+      seenPaths.add(dest.absolutePath)
+      // Avoid re-copying unchanged large ISOs/PBPs
+      if (!dest.exists() || (size > 0L && dest.length() != size)) {
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        try {
+          resolver.openInputStream(docUri)?.use { inp ->
+            FileOutputStream(dest).use { out -> inp.copyTo(out, bufferSize = 64 * 1024) }
+          } ?: return null
+        } catch (_: Exception) {
+          return null
+        }
+      }
+      return dest
+    }
+
+    fun inspectMountedFile(file: File, relLabel: String, folderId: String): PspGameEntry? {
+      val lower = file.name.lowercase()
+      return when {
+        lower.endsWith(".pbp") -> parsePbpEntry(file, relLabel, folderId)
+        lower.endsWith(".iso") || lower.endsWith(".cso") -> {
+          val format = if (lower.endsWith(".cso")) PspGameFormat.CSO else PspGameFormat.ISO
+          val discInfo = IsoCsoReader.inspectDisc(file)
+          val meta = discInfo?.metadata
+          if (discInfo != null) {
+            PspGameEntry(
+              id = file.nameWithoutExtension,
+              title = meta?.title ?: file.nameWithoutExtension,
+              discId = meta?.discId ?: "DISC_IMAGE",
+              version = meta?.discVersion ?: "1.00",
+              systemVersion = meta?.systemVersion ?: "6.61",
+              format = format,
+              filePath = file.absolutePath,
+              relativePath = relLabel,
+              sizeBytes = file.length(),
+              iconPng = discInfo.icon0Png,
+              pic1Png = discInfo.pic1Png,
+              isEncryptedPrx = discInfo.isEncryptedPrx,
+              isoEntries = discInfo.rootEntries,
+            )
+          } else {
+            val psxInfo = PsxDiscReader.inspectBinOrImg(file)
+            PspGameEntry(
+              id = file.nameWithoutExtension,
+              title = psxInfo.title,
+              discId = psxInfo.discId,
+              version = "1.00",
+              systemVersion = "PS1",
+              format = PspGameFormat.PS1_BIN,
+              filePath = file.absolutePath,
+              relativePath = relLabel,
+              sizeBytes = file.length(),
+              isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
+            )
+          }
+        }
+        lower.endsWith(".bin") || lower.endsWith(".img") || lower.endsWith(".exe") -> {
+          val psxInfo = PsxDiscReader.inspectBinOrImg(file)
+          PspGameEntry(
+            id = file.nameWithoutExtension,
+            title = psxInfo.title,
+            discId = psxInfo.discId,
+            version = "1.00",
+            systemVersion = "PS1",
+            format = if (psxInfo.isPsxExeDirect) PspGameFormat.PSX_EXE else PspGameFormat.PS1_BIN,
+            filePath = file.absolutePath,
+            relativePath = relLabel,
+            sizeBytes = file.length(),
+            isoEntries = listOfNotNull(psxInfo.bootExePath, psxInfo.systemCnfText),
+          )
+        }
+        lower.endsWith(".elf") -> PspGameEntry(
+          id = folderId,
+          title = file.nameWithoutExtension.replace('_', ' '),
+          discId = file.nameWithoutExtension.take(9).uppercase(),
+          version = "1.00",
+          systemVersion = "6.61",
+          format = PspGameFormat.ELF,
+          filePath = file.absolutePath,
+          relativePath = relLabel,
+          sizeBytes = file.length(),
+        )
+        else -> null
+      }
+    }
+
+    // Recursively walk up to depth 3 so root files, ISO/, PS1/, and PSP/GAME/<Title>/EBOOT.PBP are all discovered
+    fun walkDir(parentDocId: String, subSegments: List<String>, depth: Int) {
+      if (depth > 3) return
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+      try {
+        resolver.query(
+          childrenUri,
+          arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+          ),
+          null,
+          null,
+          null,
+        )?.use { cursor ->
+          while (cursor.moveToNext()) {
+            val docId = cursor.getString(0) ?: continue
+            val name = cursor.getString(1) ?: continue
+            val mime = cursor.getString(2) ?: ""
+            val size = cursor.getLong(3)
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+              // Skip SAVEDATA/PHOTO/MUSIC/VIDEO/THEME/SYSTEM if user picked the whole PSP/ or root Memory Stick folder
+              if (name.equals("SAVEDATA", true) ||
+                name.equals("PHOTO", true) ||
+                name.equals("MUSIC", true) ||
+                name.equals("VIDEO", true) ||
+                name.equals("THEME", true) ||
+                name.equals("SYSTEM", true) ||
+                name.equals("COMMON", true) ||
+                name.equals("seplugins", true)
+              ) {
+                continue
+              }
+              walkDir(docId, subSegments + name, depth + 1)
+            } else {
+              val synced = syncDocFile(docId, name, size, subSegments) ?: continue
+              val relLabel = buildString {
+                append(folderLabel)
+                subSegments.forEach { append("/").append(it) }
+                append("/").append(name)
+              }
+              val folderId = subSegments.lastOrNull() ?: synced.nameWithoutExtension
+              val lastFolder = subSegments.lastOrNull()
+              val isContainerFolder = lastFolder == null ||
+                lastFolder.equals("PSP", true) ||
+                lastFolder.equals("GAME", true) ||
+                lastFolder.equals("ISO", true) ||
+                lastFolder.equals("PS1", true) ||
+                lastFolder.equals("PSX", true) ||
+                isFirmwareFolderName(lastFolder)
+              inspectMountedFile(synced, relLabel, folderId)?.let { entry ->
+                // Only keep per-game subfolders for PS1 games, PS1-to-PSP conversions, and firmware updaters.
+                // Native PSP games are loaded flat (no per-game subfolder).
+                if (isContainerFolder || isPs1EntryFormat(entry.format)) {
+                  entries.add(entry)
+                }
+              }
+            }
+          }
+        }
+      } catch (_: Exception) {
+      }
+    }
+
+    try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return@withContext emptyList()
+      walkDir(startDocId, emptyList(), 0)
+    } catch (_: Exception) {
+    }
+
+    // Remove stale mounted files no longer in the selected folder
+    mountRoot.walkBottomUp().forEach { f ->
+      if (f.isFile && f.absolutePath !in seenPaths) f.delete()
+    }
+    entries.sortedBy { it.title.lowercase() }
+  }
+
+  suspend fun scanSavesFromTree(
+    treeUri: Uri,
+    folderLabel: String,
+    subPath: String? = null,
+  ): List<PspSaveEntry> = withContext(Dispatchers.IO) {
+    val saves = mutableListOf<PspSaveEntry>()
+    val resolver = context.contentResolver
+    try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return@withContext emptyList()
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, startDocId)
+      resolver.query(
+        childrenUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+          DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          val docId = cursor.getString(0) ?: continue
+          val name = cursor.getString(1) ?: continue
+          val mime = cursor.getString(2) ?: ""
+          val lastMod = cursor.getLong(3)
+          if (mime != DocumentsContract.Document.MIME_TYPE_DIR) continue
+          var sfoBytes: ByteArray? = null
+          var iconBytes: ByteArray? = null
+          var hasState = false
+          var totalSize = 0L
+          val subUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+          resolver.query(
+            subUri,
+            arrayOf(
+              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+              DocumentsContract.Document.COLUMN_SIZE,
+            ),
+            null,
+            null,
+            null,
+          )?.use { subCursor ->
+            while (subCursor.moveToNext()) {
+              val sId = subCursor.getString(0) ?: continue
+              val sName = subCursor.getString(1) ?: continue
+              val sSize = subCursor.getLong(2)
+              totalSize += sSize
+              val itemUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, sId)
+              if (sName.equals("PARAM.SFO", true) && sSize in 1..262144) {
+                sfoBytes = resolver.openInputStream(itemUri)?.use { it.readBytes() }
+              } else if (sName.equals("ICON0.PNG", true) && sSize in 1..1048576) {
+                iconBytes = resolver.openInputStream(itemUri)?.use { it.readBytes() }
+              } else if (sName.equals("STATE0.BIN", true)) {
+                hasState = true
+              }
+            }
+          }
+          val sfo = sfoBytes?.let { SfoParser.parse(it) }
+          saves.add(
+            PspSaveEntry(
+              folderName = name,
+              title = sfo?.title ?: name,
+              detail = sfo?.savedataDetail?.ifBlank { null } ?: "$folderLabel/$name",
+              folderPath = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString(),
+              totalBytes = totalSize,
+              lastModified = lastMod,
+              hasStateSnapshot = hasState,
+              iconPng = iconBytes,
+              isExternalSynced = true,
+              displayLocation = "$folderLabel/$name",
+            ),
+          )
+        }
+      }
+    } catch (_: Exception) {
+    }
+    saves.sortedByDescending { it.lastModified }
+  }
+
+  suspend fun scanThemeFileCountFromTree(treeUri: Uri, subPath: String? = null): Int = withContext(Dispatchers.IO) {
+    val themeExts = setOf("zip", "ptf", "rco", "png", "jpg", "jpeg", "webp", "bmp")
+    countFilesInTree(treeUri, themeExts, subPath)
+  }
+
+  suspend fun scanFirmwareCountFromTree(treeUri: Uri, subPath: String? = null): Int = withContext(Dispatchers.IO) {
+    val fwExts = setOf("pbp", "elf", "prx", "zip")
+    countFilesInTree(treeUri, fwExts, subPath)
+  }
+
+  suspend fun scanSlotFileCountFromTree(treeUri: Uri, subPath: String? = null): Int = withContext(Dispatchers.IO) {
+    countFilesInTree(treeUri, null, subPath)
+  }
+
+  private fun countFilesInTree(treeUri: Uri, extensions: Set<String>?, subPath: String? = null): Int {
+    val resolver = context.contentResolver
+    var count = 0
+    try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return 0
+      val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, startDocId)
+      resolver.query(
+        childrenUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          val name = cursor.getString(0) ?: continue
+          val mime = cursor.getString(1) ?: ""
+          if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+          if (extensions != null) {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext !in extensions) continue
+          }
+          count++
+        }
+      }
+    } catch (_: Exception) {
+    }
+    return count
+  }
+
+  private fun findOrCreateDirInTree(treeUri: Uri, parentUri: Uri, name: String): Uri? {
+    val resolver = context.contentResolver
+    val parentDocId = DocumentsContract.getDocumentId(parentUri)
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    return try {
+      resolver.query(
+        childrenUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          val disp = cursor.getString(1)
+          val mime = cursor.getString(2)
+          if (disp == name && mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+            return DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0))
+          }
+        }
+      }
+      DocumentsContract.createDocument(resolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun findChildDocUri(treeUri: Uri, parentUri: Uri, name: String): Uri? {
+    val resolver = context.contentResolver
+    val parentDocId = DocumentsContract.getDocumentId(parentUri)
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    return try {
+      resolver.query(
+        childrenUri,
+        arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        ),
+        null,
+        null,
+        null,
+      )?.use { cursor ->
+        while (cursor.moveToNext()) {
+          if (cursor.getString(1).equals(name, ignoreCase = false)) {
+            return DocumentsContract.buildDocumentUriUsingTree(treeUri, cursor.getString(0))
+          }
+        }
+        null
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun writeBytesToTree(
+    treeUri: Uri,
+    parentUri: Uri,
+    fileName: String,
+    mimeType: String,
+    bytes: ByteArray,
+  ): Boolean {
+    val resolver = context.contentResolver
+    return try {
+      val existing = findChildDocUri(treeUri, parentUri, fileName)
+      val target = existing ?: DocumentsContract.createDocument(resolver, parentUri, mimeType, fileName)
+        ?: return false
+      resolver.openOutputStream(target, "wt")?.use { out ->
+        out.write(bytes)
+        out.flush()
+      } ?: return false
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun writeFileToTree(
+    treeUri: Uri,
+    parentUri: Uri,
+    sourceFile: File,
+    fileName: String,
+  ): Boolean {
+    val resolver = context.contentResolver
+    return try {
+      val existing = findChildDocUri(treeUri, parentUri, fileName)
+      val target = existing ?: DocumentsContract.createDocument(
+        resolver,
+        parentUri,
+        "application/octet-stream",
+        fileName,
+      ) ?: return false
+      resolver.openOutputStream(target, "wt")?.use { out ->
+        sourceFile.inputStream().use { inp -> inp.copyTo(out, bufferSize = 64 * 1024) }
+      } ?: return false
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun ensureSubdirUriInTree(treeUri: Uri, subPath: String?): Uri? {
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    var curUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+    if (subPath.isNullOrBlank()) return curUri
+    for (seg in subPath.trim('/').split('/').filter { it.isNotBlank() }) {
+      curUri = findOrCreateDirInTree(treeUri, curUri, seg) ?: return null
+    }
+    return curUri
+  }
+
+  private fun writeSaveFolderFilesToTree(
+    treeUri: Uri,
+    folderName: String,
+    sfoBytes: ByteArray,
+    stateBytes: ByteArray,
+    dataBinBytes: ByteArray,
+    iconBytes: ByteArray?,
+    subPath: String? = null,
+  ): Boolean {
+    return try {
+      val baseUri = ensureSubdirUriInTree(treeUri, subPath) ?: return false
+      val saveDirUri = findOrCreateDirInTree(treeUri, baseUri, folderName) ?: return false
+      val okSfo = writeBytesToTree(treeUri, saveDirUri, "PARAM.SFO", "application/octet-stream", sfoBytes)
+      val okState = writeBytesToTree(treeUri, saveDirUri, "STATE0.BIN", "application/octet-stream", stateBytes)
+      writeBytesToTree(treeUri, saveDirUri, "DATA.BIN", "application/octet-stream", dataBinBytes)
+      if (iconBytes != null) {
+        writeBytesToTree(treeUri, saveDirUri, "ICON0.PNG", "image/png", iconBytes)
+      }
+      okSfo && okState
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun readSaveStateFromTree(
+    treeUri: Uri,
+    folderName: String,
+    subPath: String? = null,
+  ): ByteArray? {
+    val resolver = context.contentResolver
+    return try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return null
+      val baseUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, startDocId)
+      val folderUri = findChildDocUri(treeUri, baseUri, folderName) ?: return null
+      val stateUri = findChildDocUri(treeUri, folderUri, "STATE0.BIN") ?: return null
+      resolver.openInputStream(stateUri)?.use { it.readBytes() }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun deleteChildInTree(
+    treeUri: Uri,
+    name: String,
+    subPath: String? = null,
+  ): Boolean {
+    return try {
+      val startDocId = resolveSubdirDocIdInTree(treeUri, subPath) ?: return false
+      val baseUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, startDocId)
+      val target = findChildDocUri(treeUri, baseUri, name) ?: return false
+      DocumentsContract.deleteDocument(context.contentResolver, target)
+    } catch (_: Exception) {
+      false
+    }
   }
 
   fun totalMemoryStickBytes(): Long {
