@@ -1,6 +1,6 @@
 {
   "name": "AetherPSX",
-  "description": "Authentic PSP XMB interface, Memory Stick PSP folder manager, and built-in MIPS emulator for .ISO, .CSO, and .PBP titles.",
+  "description": "AetherPSX is an authentic PSP & PS1 emulator for Android featuring a real PSP XMB interface, Memory Stick ms0:/ folder manager, MIPS R4000 HLE interpreter, wireless controller auto-hide support, and official gameboot splash sequences.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
