@@ -55,6 +55,10 @@ sealed interface XmbItem {
 enum class XmbMediaKind { PHOTO, MUSIC, VIDEO }
 
 enum class XmbActionType {
+  SYSTEM_UPDATE,
+  SYSTEM_INFORMATION,
+  FIRMWARE_MANAGER,
+  CFW_VSH_MENU,
   INSTALL_XMB_PACKAGE,
   THEME_SETTINGS,
   SOUND_SETTINGS,
@@ -69,8 +73,62 @@ enum class XmbActionType {
   OPEN_GAME_COMPAT_INFO,
 }
 
+enum class FirmwareType(
+  val id: String,
+  val displayName: String,
+  val isCustom: Boolean,
+  val defaultTitle: String,
+  val folderName: String,
+  val description: String,
+) {
+  OFW_661(
+    id = "ofw_661",
+    displayName = "Version 6.61 (Official Sony)",
+    isCustom = false,
+    defaultTitle = "PSP™ Update ver 6.61",
+    folderName = "UPDATE",
+    description = "Official Sony PlayStation®Portable System Software v6.61",
+  ),
+  CFW_661_PRO_C2(
+    id = "cfw_pro_c2",
+    displayName = "Version 6.61 PRO-C2",
+    isCustom = true,
+    defaultTitle = "6.61 PRO-C Updater",
+    folderName = "PROUPDATE",
+    description = "Team PRO Custom Firmware • VSH Menu • Inferno ISO Driver • PS1 Popcorn Engine",
+  ),
+  CFW_661_LME(
+    id = "cfw_lme",
+    displayName = "Version 6.61 LME-2.3",
+    isCustom = true,
+    defaultTitle = "6.61 LME Installer",
+    folderName = "LMEUPDATE",
+    description = "Light Minimum Edition 2.3 by neur0n & rahWr • MIPS Kernel HLE • Homebrew Flasher",
+  ),
+  CFW_ARK4(
+    id = "cfw_ark4",
+    displayName = "Version 6.61 ARK-4",
+    isCustom = true,
+    defaultTitle = "ARK-4 CFW Loader",
+    folderName = "ARK4",
+    description = "Modern Universal Custom Firmware by Acid_Snake • Enhanced Memory & Plugins",
+  ),
+  CUSTOM_IMPORTED(
+    id = "custom_imported",
+    displayName = "Custom Imported Firmware",
+    isCustom = true,
+    defaultTitle = "Custom Firmware",
+    folderName = "CUSTOM_FW",
+    description = "User-imported custom firmware EBOOT / archive package",
+  ),
+}
+
 sealed interface ActiveOverlay {
   data object None : ActiveOverlay
+  data object SystemUpdateDialog : ActiveOverlay
+  data object SystemInformation : ActiveOverlay
+  data object FirmwareManager : ActiveOverlay
+  data object CfwVshMenu : ActiveOverlay
   data object MemoryStickExplorer : ActiveOverlay
   data object XmbPackageInstaller : ActiveOverlay
   data object ThemePicker : ActiveOverlay

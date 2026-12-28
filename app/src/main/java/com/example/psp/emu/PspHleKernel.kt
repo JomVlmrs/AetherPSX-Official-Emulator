@@ -3,8 +3,8 @@ package com.example.psp.emu
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.File
+import java.io.RandomAccessFile
 import kotlin.math.sin
 
 object PspButtons {
@@ -24,7 +24,8 @@ object PspButtons {
 }
 
 /**
- * High-Level Emulation (HLE) PSP OS kernel, controller, audio, and 2D GE display bridge.
+ * PPSSPP-aligned High-Level Emulation (HLE) PSP OS kernel, sceDisplay, sceCtrl,
+ * sceIo (ms0:/ sandboxed), sceRtc, scePower, sceGe, and Audio bridge.
  */
 class PspHleKernel(
   private val memory: PspMemory,
@@ -34,7 +35,7 @@ class PspHleKernel(
     const val SCREEN_HEIGHT = 272
     const val VRAM_STRIDE = 512
 
-    // Standard + HLE Syscall numbers
+    // Standard + PPSSPP-aligned HLE Syscall numbers
     const val SYS_DISPLAY_WAIT_VBLANK = 0x2000
     const val SYS_CTRL_READ_BUFFER = 0x2001
     const val SYS_KERNEL_EXIT_GAME = 0x2002
@@ -46,6 +47,19 @@ class PspHleKernel(
     const val SYS_AUDIO_BEEP = 0x2008
     const val SYS_DISPLAY_SET_FRAMEBUF = 0x2009
     const val SYS_GE_DRAW_GRID_PLASMA = 0x200A
+    const val SYS_KERNEL_DELAY_THREAD = 0x200B
+    const val SYS_RTC_GET_CURRENT_TICK = 0x200C
+    const val SYS_POWER_SET_CLOCK_FREQ = 0x200D
+    const val SYS_IO_OPEN = 0x200E
+    const val SYS_IO_READ = 0x200F
+    const val SYS_IO_CLOSE = 0x2010
+    const val SYS_IO_WRITE = 0x2011
+    const val SYS_GE_LIST_ENQUEUE = 0x2012
+    const val SYS_GE_DRAW_SYNC = 0x2013
+    const val SYS_DISPLAY_GET_MODE = 0x2014
+    const val SYS_KERNEL_GET_SYSTEM_TIME_WIDE = 0x2015
+
+    fun glyph5x7(ch: Char): IntArray = BitmapFont5x7.glyphFor(ch)
   }
 
   @Volatile var pressedButtons: Int = 0
@@ -54,10 +68,21 @@ class PspHleKernel(
   @Volatile var frameReady: Boolean = false
   @Volatile var exitRequested: Boolean = false
   @Volatile var soundEnabled: Boolean = true
+  @Volatile var cpuClockMhz: Int = 222
+  @Volatile var busClockMhz: Int = 111
+  @Volatile var unhandledSyscalls: Int = 0
 
   var activeFrameBufAddr: Int = PspMemory.VRAM_BASE
+  private var memoryStickRoot: File? = null
+  private val openFds = mutableMapOf<Int, RandomAccessFile>()
+  private var nextFd = 3
+  private var nextGeListId = 1
   private val startNanos = System.nanoTime()
   private var lastBeepMs = 0L
+
+  fun setMemoryStickRoot(root: File?) {
+    memoryStickRoot = root
+  }
 
   fun reset() {
     pressedButtons = 0
@@ -66,6 +91,19 @@ class PspHleKernel(
     frameReady = false
     exitRequested = false
     activeFrameBufAddr = PspMemory.VRAM_BASE
+    cpuClockMhz = 222
+    busClockMhz = 111
+    unhandledSyscalls = 0
+    nextGeListId = 1
+    closeAllFds()
+  }
+
+  private fun closeAllFds() {
+    openFds.values.forEach {
+      try { it.close() } catch (_: Exception) {}
+    }
+    openFds.clear()
+    nextFd = 3
   }
 
   fun handleSyscall(code: Int, cpu: MipsCpu) {
@@ -93,9 +131,55 @@ class PspHleKernel(
       SYS_GET_TIME_LOW -> {
         cpu.gpr[2] = ((System.nanoTime() - startNanos) / 1000L).toInt()
       }
+      SYS_KERNEL_GET_SYSTEM_TIME_WIDE -> {
+        val us = (System.nanoTime() - startNanos) / 1000L
+        cpu.gpr[2] = (us and 0xFFFFFFFFL).toInt()
+        cpu.gpr[3] = ((us ushr 32) and 0xFFFFFFFFL).toInt()
+      }
+      SYS_KERNEL_DELAY_THREAD -> {
+        val usec = cpu.gpr[4]
+        if (usec >= 16_000) frameReady = true
+        cpu.gpr[2] = 0
+      }
+      SYS_RTC_GET_CURRENT_TICK -> {
+        val ptr = cpu.gpr[4]
+        val tick = System.currentTimeMillis() * 1000L
+        if (ptr != 0) {
+          memory.writeWord(ptr, (tick and 0xFFFFFFFFL).toInt())
+          memory.writeWord(ptr + 4, ((tick ushr 32) and 0xFFFFFFFFL).toInt())
+        }
+        cpu.gpr[2] = 0
+      }
+      SYS_POWER_SET_CLOCK_FREQ -> {
+        cpuClockMhz = cpu.gpr[5].coerceIn(66, 333)
+        busClockMhz = cpu.gpr[6].coerceIn(33, 166)
+        cpu.gpr[2] = 0
+      }
       SYS_DISPLAY_SET_FRAMEBUF -> {
         val addr = cpu.gpr[4]
         if (addr != 0) activeFrameBufAddr = addr
+        cpu.gpr[2] = 0
+      }
+      SYS_DISPLAY_GET_MODE -> {
+        // $a0 = mode*, $a1 = width*, $a2 = height*
+        if (cpu.gpr[4] != 0) memory.writeWord(cpu.gpr[4], 0)
+        if (cpu.gpr[5] != 0) memory.writeWord(cpu.gpr[5], SCREEN_WIDTH)
+        if (cpu.gpr[6] != 0) memory.writeWord(cpu.gpr[6], SCREEN_HEIGHT)
+        cpu.gpr[2] = 0
+      }
+      SYS_IO_OPEN -> handleIoOpen(cpu)
+      SYS_IO_READ -> handleIoRead(cpu)
+      SYS_IO_WRITE -> handleIoWrite(cpu)
+      SYS_IO_CLOSE -> {
+        val fd = cpu.gpr[4]
+        val raf = openFds.remove(fd)
+        try { raf?.close() } catch (_: Exception) {}
+        cpu.gpr[2] = if (raf != null) 0 else -1
+      }
+      SYS_GE_LIST_ENQUEUE -> {
+        cpu.gpr[2] = nextGeListId++
+      }
+      SYS_GE_DRAW_SYNC -> {
         cpu.gpr[2] = 0
       }
       SYS_GE_CLEAR -> {
@@ -186,8 +270,58 @@ class PspHleKernel(
         }
       }
       else -> {
+        unhandledSyscalls++
         cpu.gpr[2] = 0
       }
+    }
+  }
+
+  private fun handleIoOpen(cpu: MipsCpu) {
+    val root = memoryStickRoot ?: run { cpu.gpr[2] = -1; return }
+    val rawPath = memory.readAsciiString(cpu.gpr[4], 160)
+    val rel = rawPath.removePrefix("ms0:/").removePrefix("ms0:").trimStart('/')
+    val flags = cpu.gpr[5]
+    val writable = (flags and 0x0002) != 0 || (flags and 0x0200) != 0
+    try {
+      val rootCanon = root.canonicalFile
+      val target = File(rootCanon, rel).canonicalFile
+      if (!target.path.startsWith(rootCanon.path + File.separator) && target != rootCanon) {
+        cpu.gpr[2] = -1
+        return
+      }
+      if (writable) target.parentFile?.mkdirs()
+      if (!writable && !target.exists()) {
+        cpu.gpr[2] = -1
+        return
+      }
+      val fd = nextFd++
+      openFds[fd] = RandomAccessFile(target, if (writable) "rw" else "r")
+      cpu.gpr[2] = fd
+    } catch (_: Exception) {
+      cpu.gpr[2] = -1
+    }
+  }
+
+  private fun handleIoRead(cpu: MipsCpu) {
+    val raf = openFds[cpu.gpr[4]] ?: run { cpu.gpr[2] = -1; return }
+    val dst = cpu.gpr[5]
+    val len = cpu.gpr[6].coerceIn(0, 256 * 1024)
+    val buf = ByteArray(len)
+    val read = try { raf.read(buf) } catch (_: Exception) { -1 }
+    if (read > 0) memory.writeBytes(dst, buf, 0, read)
+    cpu.gpr[2] = read.coerceAtLeast(0)
+  }
+
+  private fun handleIoWrite(cpu: MipsCpu) {
+    val raf = openFds[cpu.gpr[4]] ?: run { cpu.gpr[2] = -1; return }
+    val src = cpu.gpr[5]
+    val len = cpu.gpr[6].coerceIn(0, 256 * 1024)
+    val buf = ByteArray(len) { i -> memory.readByte(src + i).toByte() }
+    try {
+      raf.write(buf)
+      cpu.gpr[2] = len
+    } catch (_: Exception) {
+      cpu.gpr[2] = -1
     }
   }
 
@@ -309,6 +443,9 @@ private object BitmapFont5x7 {
     '!' to intArrayOf(0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100),
     '[' to intArrayOf(0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110),
     ']' to intArrayOf(0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110),
+    '(' to intArrayOf(0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010),
+    ')' to intArrayOf(0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000),
+    '_' to intArrayOf(0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111),
     ' ' to intArrayOf(0, 0, 0, 0, 0, 0, 0),
   )
 

@@ -4,13 +4,16 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 
 /**
- * 32-bit little-endian MIPS R4000 (Allegrex) interpreter with branch delay slots.
+ * 32-bit little-endian MIPS R3000A (PS1 / DuckStation) & R4000 Allegrex (PSP / PPSSPP)
+ * interpreter with branch delay slots, LWL/LWR/SWL/SWR, COP0 stubs, and PS1 BIOS traps.
  */
 class MipsCpu(
   val memory: PspMemory,
   private val onSyscall: (code: Int, cpu: MipsCpu) -> Unit,
+  private val onBiosCall: ((vector: Int, cpu: MipsCpu) -> Boolean)? = null,
 ) {
   val gpr = IntArray(32)
+  val cp0 = IntArray(32)
   var hi: Int = 0
   var lo: Int = 0
   var pc: Int = 0x08800000
@@ -19,8 +22,14 @@ class MipsCpu(
   var totalInstructions: Long = 0L
   var halted: Boolean = false
 
-  fun reset(entryPc: Int = 0x08800000, stackPointer: Int = 0x08FF0000) {
+  fun reset(
+    entryPc: Int = 0x08800000,
+    stackPointer: Int = 0x08FF0000,
+    globalPointer: Int = 0,
+  ) {
     gpr.fill(0)
+    cp0.fill(0)
+    cp0[12] = 0x00000401 // SR: basic interrupt enable bits
     hi = 0
     lo = 0
     pc = entryPc
@@ -28,12 +37,33 @@ class MipsCpu(
     inDelaySlot = false
     totalInstructions = 0L
     halted = false
-    gpr[29] = stackPointer // $sp
-    gpr[31] = 0x00000000   // $ra
+    gpr[28] = globalPointer // $gp
+    gpr[29] = stackPointer  // $sp
+    gpr[31] = 0x00000000    // $ra
   }
 
   fun step(): Boolean {
     if (halted) return false
+
+    // DuckStation-style PS1 BIOS jump vector trap (A0 / B0 / C0)
+    if (memory.ps1Mode && onBiosCall != null) {
+      val physPc = pc and 0x1FFFFFFF
+      if (physPc == 0x000000A0 || physPc == 0x000000B0 || physPc == 0x000000C0) {
+        if (onBiosCall.invoke(physPc, this)) {
+          gpr[0] = 0
+          totalInstructions++
+          pc = gpr[31]
+          nextPc = pc + 4
+          inDelaySlot = false
+          if (pc == 0) {
+            halted = true
+            return false
+          }
+          return true
+        }
+      }
+    }
+
     val instr = memory.readWord(pc)
     val curPc = pc
     val targetNextPc = nextPc
@@ -72,6 +102,9 @@ class MipsCpu(
           0x0C -> { // SYSCALL
             val code = (instr ushr 6) and 0xFFFFF
             onSyscall(code, this)
+          }
+          0x0D -> { // BREAK
+            // Non-fatal debug break stub
           }
           0x10 -> setReg(rd, hi) // MFHI
           0x11 -> hi = gpr[rs] // MTHI
@@ -166,11 +199,21 @@ class MipsCpu(
       0x0D -> setReg(rt, gpr[rs] or imm) // ORI
       0x0E -> setReg(rt, gpr[rs] xor imm) // XORI
       0x0F -> setReg(rt, imm shl 16) // LUI
+      0x10 -> { // COP0 (MFC0 / MTC0 / RFE)
+        when (rs) {
+          0x00 -> setReg(rt, cp0[rd]) // MFC0
+          0x04 -> cp0[rd] = gpr[rt]   // MTC0
+          0x10 -> if (funct == 0x10) { // RFE
+            val sr = cp0[12]
+            cp0[12] = (sr and 0x3F.inv()) or ((sr ushr 2) and 0x0F) or (sr and 0x30)
+          }
+        }
+      }
       0x1C -> { // SPECIAL2 (Allegrex MUL / CLZ / CLO)
-        if (funct == 0x02) { // MUL
-          setReg(rd, gpr[rs] * gpr[rt])
-        } else if (funct == 0x20) { // CLZ
-          setReg(rd, Integer.numberOfLeadingZeros(gpr[rs]))
+        when (funct) {
+          0x02 -> setReg(rd, gpr[rs] * gpr[rt]) // MUL
+          0x20 -> setReg(rd, Integer.numberOfLeadingZeros(gpr[rs])) // CLZ
+          0x21 -> setReg(rd, Integer.numberOfLeadingZeros(gpr[rs].inv())) // CLO
         }
       }
       0x20 -> { // LB
@@ -181,12 +224,64 @@ class MipsCpu(
         val h = memory.readHalf(gpr[rs] + simm)
         setReg(rt, (h shl 16) shr 16)
       }
+      0x22 -> { // LWL (little-endian)
+        val addr = gpr[rs] + simm
+        val aligned = addr and 3.inv()
+        val mem = memory.readWord(aligned)
+        val cur = gpr[rt]
+        val res = when (addr and 3) {
+          0 -> (cur and 0x00FFFFFF) or (mem shl 24)
+          1 -> (cur and 0x0000FFFF) or (mem shl 16)
+          2 -> (cur and 0x000000FF) or (mem shl 8)
+          else -> mem
+        }
+        setReg(rt, res)
+      }
       0x23 -> setReg(rt, memory.readWord(gpr[rs] + simm)) // LW
       0x24 -> setReg(rt, memory.readByte(gpr[rs] + simm)) // LBU
       0x25 -> setReg(rt, memory.readHalf(gpr[rs] + simm)) // LHU
+      0x26 -> { // LWR (little-endian)
+        val addr = gpr[rs] + simm
+        val aligned = addr and 3.inv()
+        val mem = memory.readWord(aligned)
+        val cur = gpr[rt]
+        val res = when (addr and 3) {
+          0 -> mem
+          1 -> (cur and 0xFF000000.toInt()) or (mem ushr 8)
+          2 -> (cur and 0xFFFF0000.toInt()) or (mem ushr 16)
+          else -> (cur and 0xFFFFFF00.toInt()) or (mem ushr 24)
+        }
+        setReg(rt, res)
+      }
       0x28 -> memory.writeByte(gpr[rs] + simm, gpr[rt]) // SB
       0x29 -> memory.writeHalf(gpr[rs] + simm, gpr[rt]) // SH
+      0x2A -> { // SWL (little-endian)
+        val addr = gpr[rs] + simm
+        val aligned = addr and 3.inv()
+        val mem = memory.readWord(aligned)
+        val value = gpr[rt]
+        val res = when (addr and 3) {
+          0 -> (mem and 0xFFFFFF00.toInt()) or (value ushr 24)
+          1 -> (mem and 0xFFFF0000.toInt()) or (value ushr 16)
+          2 -> (mem and 0xFF000000.toInt()) or (value ushr 8)
+          else -> value
+        }
+        memory.writeWord(aligned, res)
+      }
       0x2B -> memory.writeWord(gpr[rs] + simm, gpr[rt]) // SW
+      0x2E -> { // SWR (little-endian)
+        val addr = gpr[rs] + simm
+        val aligned = addr and 3.inv()
+        val mem = memory.readWord(aligned)
+        val value = gpr[rt]
+        val res = when (addr and 3) {
+          0 -> value
+          1 -> (mem and 0x000000FF) or (value shl 8)
+          2 -> (mem and 0x0000FFFF) or (value shl 16)
+          else -> (mem and 0x00FFFFFF) or (value shl 24)
+        }
+        memory.writeWord(aligned, res)
+      }
     }
 
     gpr[0] = 0
@@ -209,6 +304,7 @@ class MipsCpu(
 
   fun serializeInto(dos: DataOutputStream) {
     for (i in 0 until 32) dos.writeInt(gpr[i])
+    for (i in 0 until 32) dos.writeInt(cp0[i])
     dos.writeInt(hi)
     dos.writeInt(lo)
     dos.writeInt(pc)
@@ -219,6 +315,7 @@ class MipsCpu(
 
   fun deserializeFrom(dis: DataInputStream) {
     for (i in 0 until 32) gpr[i] = dis.readInt()
+    for (i in 0 until 32) cp0[i] = dis.readInt()
     hi = dis.readInt()
     lo = dis.readInt()
     pc = dis.readInt()

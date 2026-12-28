@@ -12,17 +12,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.psp.emu.HomebrewRomBuilder
 import com.example.psp.emu.PspEmulatorEngine
+import com.example.psp.fs.ImportedFirmwareRecord
 import com.example.psp.fs.PspFolderNode
 import com.example.psp.fs.PspGameEntry
 import com.example.psp.fs.PspMediaEntry
 import com.example.psp.fs.PspMemoryStickManager
 import com.example.psp.fs.PspSaveEntry
+import com.example.psp.fs.XmbSnapshotConfig
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private val Context.xmbDataStore by preferencesDataStore(name = "xmb_pocket_prefs")
@@ -35,7 +39,19 @@ data class XmbUiState(
   val soundEnabled: Boolean = true,
   val scanlinesEnabled: Boolean = false,
   val xmbPackageInstalled: Boolean = true,
-  val xmbFirmwareVersion: String = "6.61 XMB-HLE",
+  val xmbFirmwareVersion: String = "6.61",
+  val activeFirmware: FirmwareType = FirmwareType.OFW_661,
+  val customFirmwareTitle: String? = null,
+  val importedFirmwares: List<ImportedFirmwareRecord> = emptyList(),
+  val activeFirmwareIconPng: ByteArray? = null,
+  val activeFirmwarePic1Png: ByteArray? = null,
+  val customCategoryIcons: Map<XmbCategory, ByteArray> = emptyMap(),
+  val customIconPackName: String? = null,
+  val customWallpaperBytes: ByteArray? = null,
+  val cpuClockXmb: String = "Default",
+  val cpuClockGame: String = "Default",
+  val umdIsoMode: String = "Inferno",
+  val usbDevice: String = "Memory Stick",
   val games: List<PspGameEntry> = emptyList(),
   val saves: List<PspSaveEntry> = emptyList(),
   val photos: List<PspMediaEntry> = emptyList(),
@@ -61,6 +77,13 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
     private val KEY_SOUND = booleanPreferencesKey("xmb_sound")
     private val KEY_SCANLINES = booleanPreferencesKey("xmb_scanlines")
     private val KEY_PKG_INSTALLED = booleanPreferencesKey("xmb_pkg_installed")
+    private val KEY_ACTIVE_FW = stringPreferencesKey("active_firmware_id")
+    private val KEY_CUSTOM_FW_TITLE = stringPreferencesKey("custom_firmware_title")
+    private val KEY_VSH_CLOCK_XMB = stringPreferencesKey("vsh_clock_xmb")
+    private val KEY_VSH_CLOCK_GAME = stringPreferencesKey("vsh_clock_game")
+    private val KEY_VSH_UMD_MODE = stringPreferencesKey("vsh_umd_mode")
+    private val KEY_VSH_USB_DEV = stringPreferencesKey("vsh_usb_dev")
+    const val OFFICIAL_SONY_UPDATE_URL = "http://du01.psp.update.playstation.org/update/psp/image/us/2014_1212_6be8878f475ac5b1a499b95ab2f7d301/EBOOT.PBP"
   }
 
   val memoryStick = PspMemoryStickManager(application)
@@ -84,13 +107,26 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
       val soundOn = prefs[KEY_SOUND] ?: true
       val scanlinesOn = prefs[KEY_SCANLINES] ?: false
       val pkgInstalled = prefs[KEY_PKG_INSTALLED] ?: false
+      val fwId = prefs[KEY_ACTIVE_FW] ?: FirmwareType.OFW_661.id
+      val activeFw = FirmwareType.entries.firstOrNull { it.id == fwId } ?: FirmwareType.OFW_661
+      val customTitle = prefs[KEY_CUSTOM_FW_TITLE]
+      val clockXmb = prefs[KEY_VSH_CLOCK_XMB] ?: "Default"
+      val clockGame = prefs[KEY_VSH_CLOCK_GAME] ?: "Default"
+      val umdMode = prefs[KEY_VSH_UMD_MODE] ?: "Inferno"
+      val usbDev = prefs[KEY_VSH_USB_DEV] ?: "Memory Stick"
 
       soundEngine.enabled = soundOn
       memoryStick.ensureMemoryStickStructure()
 
+      HomebrewRomBuilder.installOfficialUpdate(memoryStick, getApplication())
       if (!pkgInstalled) {
         memoryStick.installXmbSystemPackage(palette.displayName)
         getApplication<Application>().xmbDataStore.edit { it[KEY_PKG_INSTALLED] = true }
+      }
+
+      val fwDisplay = when {
+        activeFw == FirmwareType.CUSTOM_IMPORTED && !customTitle.isNullOrBlank() -> customTitle
+        else -> activeFw.displayName.removePrefix("Version ")
       }
 
       _uiState.value = _uiState.value.copy(
@@ -98,6 +134,13 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
         soundEnabled = soundOn,
         scanlinesEnabled = scanlinesOn,
         xmbPackageInstalled = true,
+        activeFirmware = activeFw,
+        customFirmwareTitle = customTitle,
+        xmbFirmwareVersion = fwDisplay,
+        cpuClockXmb = clockXmb,
+        cpuClockGame = clockGame,
+        umdIsoMode = umdMode,
+        usbDevice = usbDev,
       )
       refreshMemoryStick()
 
@@ -114,8 +157,15 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
       val photos = memoryStick.scanMedia(memoryStick.photoDir, "ms0:/PSP/PHOTO")
       val music = memoryStick.scanMedia(memoryStick.musicDir, "ms0:/PSP/MUSIC")
       val videos = memoryStick.scanMedia(memoryStick.videoDir, "ms0:/PSP/VIDEO")
+      val firmwares = memoryStick.scanImportedFirmwares()
+      val iconPack = memoryStick.loadCustomIconPack()
       val nodes = memoryStick.listDirectory(_uiState.value.explorerPath)
       val used = memoryStick.totalMemoryStickBytes()
+
+      val curFw = _uiState.value.activeFirmware
+      val matchedFwRecord = firmwares.firstOrNull {
+        it.id == curFw.id || it.folderName.equals(curFw.folderName, ignoreCase = true)
+      }
 
       _uiState.value = _uiState.value.copy(
         games = games,
@@ -123,6 +173,12 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
         photos = photos,
         music = music,
         videos = videos,
+        importedFirmwares = firmwares,
+        activeFirmwareIconPng = matchedFwRecord?.iconPng ?: _uiState.value.activeFirmwareIconPng,
+        activeFirmwarePic1Png = matchedFwRecord?.pic1Png ?: _uiState.value.activeFirmwarePic1Png,
+        customCategoryIcons = iconPack?.icons ?: emptyMap(),
+        customIconPackName = iconPack?.packName,
+        customWallpaperBytes = iconPack?.wallpaperBytes,
         explorerNodes = nodes,
         memoryStickUsedBytes = used,
       )
@@ -132,54 +188,95 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
   fun itemsForCategory(category: XmbCategory): List<XmbItem> {
     val state = _uiState.value
     return when (category) {
-      XmbCategory.SETTINGS -> listOf(
-        XmbItem.ActionItem(
-          id = "set_xmb_pkg",
-          title = "XMB System & Theme Installer",
-          subtitle = if (state.xmbPackageInstalled) "Installed: ${state.xmbFirmwareVersion}" else "Install XMB Shell & Homebrew Pack",
-          badge = "6.61",
-          actionType = XmbActionType.INSTALL_XMB_PACKAGE,
-        ),
-        XmbItem.ActionItem(
-          id = "set_theme",
-          title = "Theme Settings",
-          subtitle = "Wave Color: ${state.themePalette.displayName}",
-          badge = "PTF",
-          actionType = XmbActionType.THEME_SETTINGS,
-        ),
-        XmbItem.ActionItem(
-          id = "set_ms_explorer",
-          title = "Memory Stick™ Folder Browser",
-          subtitle = "Browse ms0:/PSP/GAME, SAVEDATA, ISO, SYSTEM",
-          badge = "ms0:",
-          actionType = XmbActionType.MEMORY_STICK_EXPLORER,
-        ),
-        XmbItem.ActionItem(
-          id = "set_export_psp",
-          title = "Sync / Export PSP Folder to Device",
-          subtitle = "Write real PSP/ & ISO/ folders to external storage",
-          badge = "SYNC",
-          actionType = XmbActionType.EXPORT_PSP_FOLDER,
-        ),
-        XmbItem.ActionItem(
-          id = "set_sound",
-          title = "Key Tone & Game Audio",
-          subtitle = if (state.soundEnabled) "On — XMB clicks & emulator audio active" else "Muted",
-          actionType = XmbActionType.SOUND_SETTINGS,
-        ),
-        XmbItem.ActionItem(
-          id = "set_scanlines",
-          title = "LCD Scanline Filter",
-          subtitle = if (state.scanlinesEnabled) "PSP-1000 LCD grid overlay enabled" else "Crisp native pixels",
-          actionType = XmbActionType.DISPLAY_SCANLINES,
-        ),
-      )
+      XmbCategory.SETTINGS -> buildList {
+        add(
+          XmbItem.ActionItem(
+            id = "set_fw_manager",
+            title = "Firmware Manager (OFW / CFW)",
+            subtitle = "Active: ${state.xmbFirmwareVersion} • Import & embed current XMB",
+            badge = if (state.activeFirmware.isCustom) "CFW" else "OFW",
+            actionType = XmbActionType.FIRMWARE_MANAGER,
+          ),
+        )
+        if (state.activeFirmware.isCustom) {
+          add(
+            XmbItem.ActionItem(
+              id = "set_cfw_vsh",
+              title = "CFW VSH Menu",
+              subtitle = "CPU ${state.cpuClockXmb} • ISO ${state.umdIsoMode} • USB ${state.usbDevice}",
+              badge = "VSH",
+              actionType = XmbActionType.CFW_VSH_MENU,
+            ),
+          )
+        }
+        add(
+          XmbItem.ActionItem(
+            id = "set_sys_update",
+            title = "System Update",
+            subtitle = "Update via Storage Media or Internet (ver 6.61)",
+            badge = "6.61",
+            actionType = XmbActionType.SYSTEM_UPDATE,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_usb_conn",
+            title = "USB Connection",
+            subtitle = "Browse ms0:/ Memory Stick™ root directory",
+            badge = "USB",
+            actionType = XmbActionType.MEMORY_STICK_EXPLORER,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_sys_info",
+            title = "System Settings",
+            subtitle = "System Information • System Software ${state.xmbFirmwareVersion}",
+            badge = "INFO",
+            actionType = XmbActionType.SYSTEM_INFORMATION,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_theme",
+            title = "Theme Settings",
+            subtitle = "Wave: ${state.themePalette.displayName} • Icons: ${state.customIconPackName ?: "Original XMB+ (White)"}",
+            badge = "PTF",
+            actionType = XmbActionType.THEME_SETTINGS,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_sound",
+            title = "Sound Settings",
+            subtitle = if (state.soundEnabled) "Key Tone: On" else "Key Tone: Off",
+            actionType = XmbActionType.SOUND_SETTINGS,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_scanlines",
+            title = "Display Settings",
+            subtitle = if (state.scanlinesEnabled) "LCD Grid: On" else "LCD Grid: Off",
+            actionType = XmbActionType.DISPLAY_SCANLINES,
+          ),
+        )
+        add(
+          XmbItem.ActionItem(
+            id = "set_export_psp",
+            title = "Sync / Mirror PSP/ Tree",
+            subtitle = "Mirror full PSP folder structure to chosen storage",
+            badge = "SYNC",
+            actionType = XmbActionType.EXPORT_PSP_FOLDER,
+          ),
+        )
+      }
       XmbCategory.PHOTO -> buildList {
         add(
           XmbItem.ActionItem(
             id = "photo_folder",
-            title = "ms0:/PSP/PHOTO Folder",
-            subtitle = "Manual picture & wallpaper directory",
+            title = "Memory Stick™",
+            subtitle = if (state.photos.isNotEmpty()) "${state.photos.size} image(s)" else "There are no tracks.",
             badge = "PHOTO",
             actionType = XmbActionType.MEMORY_STICK_EXPLORER,
           ),
@@ -190,8 +287,8 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
         add(
           XmbItem.ActionItem(
             id = "music_folder",
-            title = "ms0:/PSP/MUSIC Folder",
-            subtitle = "Manual audio track directory",
+            title = "Memory Stick™",
+            subtitle = if (state.music.isNotEmpty()) "${state.music.size} track(s)" else "There are no tracks.",
             badge = "MUSIC",
             actionType = XmbActionType.MEMORY_STICK_EXPLORER,
           ),
@@ -202,8 +299,8 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
         add(
           XmbItem.ActionItem(
             id = "video_folder",
-            title = "ms0:/PSP/VIDEO Folder",
-            subtitle = "Manual video clip directory",
+            title = "Memory Stick™",
+            subtitle = if (state.videos.isNotEmpty()) "${state.videos.size} video(s)" else "There are no tracks.",
             badge = "VIDEO",
             actionType = XmbActionType.MEMORY_STICK_EXPLORER,
           ),
@@ -214,9 +311,9 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
         add(
           XmbItem.ActionItem(
             id = "iso_folder",
-            title = "ms0:/ISO & ms0:/PSP/GAME Folders",
-            subtitle = "Drop ISO, CSO, PBP, & homebrew here manually",
-            badge = "ISO",
+            title = "Memory Stick™",
+            subtitle = if (state.games.isNotEmpty()) "${state.games.size} item(s)" else "There are no tracks.",
+            badge = "ms0:",
             actionType = XmbActionType.MEMORY_STICK_EXPLORER,
           ),
         )
@@ -226,7 +323,7 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
             XmbItem.ActionItem(
               id = "game_savedata_hdr",
               title = "Saved Data Utility (Memory Stick™)",
-              subtitle = "${state.saves.size} save folder(s) in ms0:/PSP/SAVEDATA",
+              subtitle = "${state.saves.size} save file(s)",
               badge = "${state.saves.size}",
               actionType = XmbActionType.SAVED_DATA_UTILITY_HEADER,
             ),
@@ -236,16 +333,23 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
       }
       XmbCategory.NETWORK -> listOf(
         XmbItem.ActionItem(
-          id = "net_pkg_dl",
-          title = "XMB Shell & Homebrew Pack",
-          subtitle = "Download / Reinstall built-in XMB wave engine & MIPS demos",
-          badge = "VSH",
+          id = "net_sys_update",
+          title = "System Update via Internet",
+          subtitle = "Official firmware download from playstation.org",
+          badge = "HTTP",
+          actionType = XmbActionType.SYSTEM_UPDATE,
+        ),
+        XmbItem.ActionItem(
+          id = "net_online_manual",
+          title = "Online Instruction Manuals",
+          subtitle = "Official PlayStation(R)Portable documentation",
+          badge = "WWW",
           actionType = XmbActionType.INSTALL_XMB_PACKAGE,
         ),
         XmbItem.ActionItem(
-          id = "net_ms_sync",
-          title = "PSP Memory Stick Folder Structure",
-          subtitle = "Inspect & sync ms0:/PSP/ directories",
+          id = "net_ms_browser",
+          title = "Memory Stick™ Browser",
+          subtitle = "Inspect ms0:/ directory tree and files",
           badge = "ms0:",
           actionType = XmbActionType.MEMORY_STICK_EXPLORER,
         ),
@@ -332,6 +436,10 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
       }
       is XmbItem.ActionItem -> {
         when (item.actionType) {
+          XmbActionType.SYSTEM_UPDATE -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.SystemUpdateDialog)
+          XmbActionType.SYSTEM_INFORMATION -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.SystemInformation)
+          XmbActionType.FIRMWARE_MANAGER -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.FirmwareManager)
+          XmbActionType.CFW_VSH_MENU -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.CfwVshMenu)
           XmbActionType.INSTALL_XMB_PACKAGE -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.XmbPackageInstaller)
           XmbActionType.THEME_SETTINGS -> _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.ThemePicker)
           XmbActionType.SOUND_SETTINGS -> toggleSound()
@@ -354,6 +462,56 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
           XmbActionType.IMPORT_VIDEO -> onRequestImportVideo()
           XmbActionType.SAVED_DATA_UTILITY_HEADER -> openExplorer("PSP/SAVEDATA")
           XmbActionType.OPEN_GAME_COMPAT_INFO -> Unit
+        }
+      }
+    }
+  }
+
+  fun downloadOfficialSonyUpdate() {
+    viewModelScope.launch {
+      _uiState.value = _uiState.value.copy(isBusy = true, installProgress = 0.05f)
+      showToast("Downloading official Sony PSP 6.61 Update (EBOOT.PBP)...")
+      withContext(Dispatchers.IO) {
+        try {
+          val url = java.net.URL(OFFICIAL_SONY_UPDATE_URL)
+          val conn = url.openConnection() as java.net.HttpURLConnection
+          conn.connectTimeout = 15000
+          conn.readTimeout = 30000
+          conn.requestMethod = "GET"
+          conn.connect()
+          val totalBytes = conn.contentLengthLong.takeIf { it > 0 } ?: 32580549L
+          val updateDir = File(memoryStick.gameDir, "UPDATE")
+          updateDir.mkdirs()
+          val outFile = File(updateDir, "EBOOT.PBP")
+          val tmpFile = File(updateDir, "EBOOT.PBP.tmp")
+          conn.inputStream.use { input ->
+            java.io.FileOutputStream(tmpFile).use { output ->
+              val buffer = ByteArray(64 * 1024)
+              var downloaded = 0L
+              var bytesRead: Int
+              var lastReport = System.currentTimeMillis()
+              while (input.read(buffer).also { bytesRead = it } != -1) {
+                output.write(buffer, 0, bytesRead)
+                downloaded += bytesRead
+                val now = System.currentTimeMillis()
+                if (now - lastReport > 250) {
+                  lastReport = now
+                  val progress = (downloaded.toFloat() / totalBytes).coerceIn(0.05f, 0.95f)
+                  _uiState.value = _uiState.value.copy(installProgress = progress)
+                }
+              }
+            }
+          }
+          if (outFile.exists()) outFile.delete()
+          tmpFile.renameTo(outFile)
+          _uiState.value = _uiState.value.copy(isBusy = false, installProgress = 1f)
+          refreshMemoryStick()
+          showToast("Official Sony 6.61 Update downloaded to ms0:/PSP/GAME/UPDATE/EBOOT.PBP")
+        } catch (e: Exception) {
+          _uiState.value = _uiState.value.copy(isBusy = false)
+          showToast("Network error: ${e.message}. Using built-in verified 6.61 update.")
+          HomebrewRomBuilder.installOfficialUpdate(memoryStick, getApplication())
+          refreshMemoryStick()
         }
       }
     }
@@ -596,6 +754,231 @@ class XmbViewModel(application: Application) : AndroidViewModel(application) {
     mediaPlayer?.release()
     mediaPlayer = null
     _uiState.value = _uiState.value.copy(playingAudio = null, isAudioPlaying = false)
+  }
+
+  private fun currentXmbSnapshot(overrideFw: FirmwareType? = null, overrideTitle: String? = null): XmbSnapshotConfig {
+    val s = _uiState.value
+    val fw = overrideFw ?: s.activeFirmware
+    return XmbSnapshotConfig(
+      firmwareId = fw.id,
+      firmwareDisplayName = overrideTitle ?: s.xmbFirmwareVersion,
+      isCustom = fw.isCustom,
+      themePaletteId = s.themePalette.id,
+      themePaletteName = s.themePalette.displayName,
+      soundEnabled = s.soundEnabled,
+      scanlinesEnabled = s.scanlinesEnabled,
+      cpuClockXmb = s.cpuClockXmb,
+      cpuClockGame = s.cpuClockGame,
+      umdIsoMode = s.umdIsoMode,
+      usbDevice = s.usbDevice,
+    )
+  }
+
+  fun openFirmwareManager() {
+    soundEngine.playConfirm()
+    refreshMemoryStick()
+    _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.FirmwareManager)
+  }
+
+  fun openCfwVshMenu() {
+    if (!_uiState.value.activeFirmware.isCustom) {
+      showToast("VSH Menu requires Custom Firmware (PRO-C2, LME-2.3, ARK-4, or Custom).")
+      return
+    }
+    soundEngine.playConfirm()
+    _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.CfwVshMenu)
+  }
+
+  fun selectAndActivateFirmware(fw: FirmwareType) {
+    viewModelScope.launch {
+      _uiState.value = _uiState.value.copy(isBusy = true)
+      when (fw) {
+        FirmwareType.OFW_661 -> HomebrewRomBuilder.installOfficialUpdate(memoryStick, getApplication())
+        FirmwareType.CFW_661_PRO_C2 -> HomebrewRomBuilder.installCfwProC2(memoryStick)
+        FirmwareType.CFW_661_LME -> HomebrewRomBuilder.installCfwLme(memoryStick)
+        FirmwareType.CFW_ARK4 -> HomebrewRomBuilder.installCfwArk4(memoryStick)
+        FirmwareType.CUSTOM_IMPORTED -> Unit
+      }
+      val displayLabel = fw.displayName.removePrefix("Version ")
+      memoryStick.saveCurrentXmbIntoFirmware(
+        folderName = fw.folderName,
+        firmwareTitle = fw.defaultTitle,
+        firmwareVersion = displayLabel,
+        snapshot = currentXmbSnapshot(overrideFw = fw, overrideTitle = displayLabel),
+      )
+      getApplication<Application>().xmbDataStore.edit {
+        it[KEY_ACTIVE_FW] = fw.id
+        if (fw != FirmwareType.CUSTOM_IMPORTED) it.remove(KEY_CUSTOM_FW_TITLE)
+      }
+      _uiState.value = _uiState.value.copy(
+        activeFirmware = fw,
+        xmbFirmwareVersion = displayLabel,
+        isBusy = false,
+      )
+      refreshMemoryStick()
+      soundEngine.playConfirm()
+      showToast("Switched XMB to ${fw.displayName} & synced current XMB profile")
+    }
+  }
+
+  fun handleFirmwareImport(uri: Uri, forceCustom: Boolean?) {
+    viewModelScope.launch {
+      _uiState.value = _uiState.value.copy(isBusy = true)
+      val res = memoryStick.importFirmwareFromUri(
+        uri = uri,
+        forceCustom = forceCustom,
+        currentXmb = currentXmbSnapshot(),
+      )
+      res.onSuccess { record ->
+        val fwType = FirmwareType.entries.firstOrNull { it.id == record.id }
+          ?: if (record.isCustom) FirmwareType.CUSTOM_IMPORTED else FirmwareType.OFW_661
+        val displayLabel = if (record.isCustom) {
+          record.title
+        } else {
+          "ver ${record.version} (Official)"
+        }
+        getApplication<Application>().xmbDataStore.edit {
+          it[KEY_ACTIVE_FW] = fwType.id
+          if (record.isCustom) {
+            it[KEY_CUSTOM_FW_TITLE] = record.title
+          } else {
+            it.remove(KEY_CUSTOM_FW_TITLE)
+          }
+        }
+        _uiState.value = _uiState.value.copy(
+          activeFirmware = fwType,
+          customFirmwareTitle = if (record.isCustom) record.title else null,
+          xmbFirmwareVersion = displayLabel,
+          activeFirmwareIconPng = record.iconPng ?: _uiState.value.activeFirmwareIconPng,
+          activeFirmwarePic1Png = record.pic1Png ?: _uiState.value.activeFirmwarePic1Png,
+          isBusy = false,
+        )
+        refreshMemoryStick()
+        soundEngine.playConfirm()
+        showToast("Imported ${if (record.isCustom) "CFW" else "OFW"} '${record.title}' & embedded current XMB -> ${record.relativePath}")
+      }.onFailure { err ->
+        _uiState.value = _uiState.value.copy(isBusy = false)
+        showToast("Firmware import failed: ${err.message}")
+      }
+    }
+  }
+
+  fun saveCurrentXmbToActiveFirmware() {
+    viewModelScope.launch {
+      val s = _uiState.value
+      val res = memoryStick.saveCurrentXmbIntoFirmware(
+        folderName = s.activeFirmware.folderName,
+        firmwareTitle = s.customFirmwareTitle ?: s.activeFirmware.defaultTitle,
+        firmwareVersion = s.xmbFirmwareVersion,
+        snapshot = currentXmbSnapshot(),
+      )
+      res.onSuccess { profileFile ->
+        refreshMemoryStick()
+        soundEngine.playConfirm()
+        showToast("Saved current XMB profile into ${s.activeFirmware.folderName}/${profileFile.name}")
+      }.onFailure { err ->
+        showToast("Failed to save XMB profile: ${err.message}")
+      }
+    }
+  }
+
+  fun cycleCpuClockXmb() {
+    val options = listOf("Default", "222/111", "266/133", "300/150", "333/166")
+    val next = options[(options.indexOf(_uiState.value.cpuClockXmb) + 1) % options.size]
+    soundEngine.playTick()
+    _uiState.value = _uiState.value.copy(cpuClockXmb = next)
+    viewModelScope.launch {
+      getApplication<Application>().xmbDataStore.edit { it[KEY_VSH_CLOCK_XMB] = next }
+      saveCurrentXmbQuietly()
+    }
+  }
+
+  fun cycleCpuClockGame() {
+    val options = listOf("Default", "222/111", "266/133", "300/150", "333/166")
+    val next = options[(options.indexOf(_uiState.value.cpuClockGame) + 1) % options.size]
+    soundEngine.playTick()
+    _uiState.value = _uiState.value.copy(cpuClockGame = next)
+    viewModelScope.launch {
+      getApplication<Application>().xmbDataStore.edit { it[KEY_VSH_CLOCK_GAME] = next }
+      saveCurrentXmbQuietly()
+    }
+  }
+
+  fun cycleUmdIsoMode() {
+    val options = listOf("Inferno", "M33 driver", "NP9660", "Normal")
+    val next = options[(options.indexOf(_uiState.value.umdIsoMode) + 1) % options.size]
+    soundEngine.playTick()
+    _uiState.value = _uiState.value.copy(umdIsoMode = next)
+    viewModelScope.launch {
+      getApplication<Application>().xmbDataStore.edit { it[KEY_VSH_UMD_MODE] = next }
+      saveCurrentXmbQuietly()
+    }
+  }
+
+  fun cycleUsbDevice() {
+    val options = listOf("Memory Stick", "Flash0", "Flash1", "UMD Disc")
+    val next = options[(options.indexOf(_uiState.value.usbDevice) + 1) % options.size]
+    soundEngine.playTick()
+    _uiState.value = _uiState.value.copy(usbDevice = next)
+    viewModelScope.launch {
+      getApplication<Application>().xmbDataStore.edit { it[KEY_VSH_USB_DEV] = next }
+      saveCurrentXmbQuietly()
+    }
+  }
+
+  fun rebootVsh() {
+    viewModelScope.launch {
+      _uiState.value = _uiState.value.copy(activeOverlay = ActiveOverlay.None, showColdboot = true)
+      if (_uiState.value.soundEnabled) soundEngine.playColdbootChord()
+      refreshMemoryStick()
+      delay(1100L)
+      _uiState.value = _uiState.value.copy(showColdboot = false)
+    }
+  }
+
+  private suspend fun saveCurrentXmbQuietly() {
+    val s = _uiState.value
+    memoryStick.saveCurrentXmbIntoFirmware(
+      folderName = s.activeFirmware.folderName,
+      firmwareTitle = s.customFirmwareTitle ?: s.activeFirmware.defaultTitle,
+      firmwareVersion = s.xmbFirmwareVersion,
+      snapshot = currentXmbSnapshot(),
+    )
+  }
+
+  fun handleIconPackImport(uri: Uri) {
+    viewModelScope.launch {
+      _uiState.value = _uiState.value.copy(isBusy = true)
+      val res = memoryStick.importIconPackZip(uri)
+      _uiState.value = _uiState.value.copy(isBusy = false)
+      res.onSuccess { pack ->
+        _uiState.value = _uiState.value.copy(
+          customCategoryIcons = pack.icons,
+          customIconPackName = pack.packName,
+          customWallpaperBytes = pack.wallpaperBytes,
+        )
+        refreshMemoryStick()
+        soundEngine.playConfirm()
+        val extra = if (pack.totalExtractedImages > 0) "${pack.totalExtractedImages} image(s)" else if (pack.hasTopmenuRco) "topmenu_plugin.rco saved" else "pack imported"
+        showToast("Loaded icon pack '${pack.packName}' ($extra)")
+      }.onFailure { err ->
+        showToast("Icon pack import failed: ${err.message}")
+      }
+    }
+  }
+
+  fun clearCustomIconPack() {
+    viewModelScope.launch {
+      memoryStick.clearCustomIconPack()
+      _uiState.value = _uiState.value.copy(
+        customCategoryIcons = emptyMap(),
+        customIconPackName = null,
+        customWallpaperBytes = null,
+      )
+      refreshMemoryStick()
+      soundEngine.playConfirm()
+      showToast("Reverted to built-in Original XMB+ (White) icons")
+    }
   }
 
   fun clearToast() {

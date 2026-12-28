@@ -307,9 +307,11 @@ private fun EmulatorTopToolbar(
         )
         if (!compact) {
           Text(
-            text = "${telemetry.fps} FPS • ${telemetry.pcHex} • ${game.discId}",
+            text = "${telemetry.engineCore} • ${telemetry.fps} FPS • ${telemetry.pcHex} • ${game.discId}",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -360,7 +362,7 @@ private fun PspViewportFrame(
         verticalArrangement = Arrangement.Center,
       ) {
         Text(
-          text = "DISC BOOT INSPECTOR • ${game.discId}",
+          text = "${telemetry.engineCore} BOOT INSPECTOR • ${game.discId}",
           style = MaterialTheme.typography.titleMedium,
           color = PspAmberWarn,
         )
@@ -370,6 +372,14 @@ private fun PspViewportFrame(
           style = MaterialTheme.typography.bodyMedium,
           color = Color.White,
         )
+        if (telemetry.discDetail.isNotEmpty()) {
+          Spacer(Modifier.height(4.dp))
+          Text(
+            text = telemetry.discDetail,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.78f),
+          )
+        }
         if (telemetry.bootHeaderHex.isNotEmpty()) {
           Spacer(Modifier.height(6.dp))
           Text(

@@ -8,15 +8,18 @@ import java.nio.ByteOrder
 data class ElfLoadResult(
   val success: Boolean,
   val entryPoint: Int = 0,
+  val globalPointer: Int = 0,
+  val stackPointer: Int = 0x08FF0000,
   val loadBase: Int = 0x08800000,
   val segmentCount: Int = 0,
   val isEncryptedPrx: Boolean = false,
+  val isPs1Exe: Boolean = false,
   val message: String = "",
 )
 
 /**
- * Loads 32-bit little-endian MIPS ELF binaries (\x7FELF) into PSP user memory (0x08800000+)
- * and builds valid ELF32 executables from assembled MIPS machine code.
+ * Loads 32-bit little-endian MIPS ELF binaries (\x7FELF, PPSSPP-aligned) and
+ * PlayStation 1 PS-X EXE binaries (DuckStation-aligned) into memory.
  */
 object PspElfLoader {
   private const val ELF_MAGIC = 0x464C457F // "\x7FELF"
@@ -24,31 +27,46 @@ object PspElfLoader {
 
   fun loadElf(elfBytes: ByteArray, memory: PspMemory, defaultBase: Int = 0x08800000): ElfLoadResult {
     if (elfBytes.size >= 0x800 && PsxDiscReader.isPsxExe(elfBytes)) {
-      val hdr = PsxDiscReader.parsePsxExeHeader(elfBytes)
+      val hdr = PsxDiscReader.parsePsxExeHeaderFull(elfBytes)
       if (hdr != null) {
-        val (pc0, tAddr) = hdr
         memory.ps1Mode = true
-        val payloadLen = elfBytes.size - 0x800
-        memory.writeBytes(tAddr, elfBytes, 0x800, payloadLen)
+        val payloadLen = minOf(
+          elfBytes.size - 0x800,
+          if (hdr.tSize > 0) hdr.tSize else elfBytes.size - 0x800,
+        ).coerceAtLeast(0)
+        memory.writeBytes(hdr.tAddr, elfBytes, 0x800, payloadLen)
+        if (hdr.bAddr != 0 && hdr.bSize > 0) {
+          memory.zeroFill(hdr.bAddr, hdr.bSize)
+        }
+        val stackPtr = when {
+          hdr.sAddr != 0 && hdr.sSize > 0 -> hdr.sAddr + hdr.sSize
+          hdr.sAddr != 0 -> hdr.sAddr
+          else -> 0x801FFF00.toInt()
+        }
         return ElfLoadResult(
           success = true,
-          entryPoint = pc0,
-          loadBase = tAddr,
+          entryPoint = hdr.pc0,
+          globalPointer = hdr.gp0,
+          stackPointer = stackPtr,
+          loadBase = hdr.tAddr,
           segmentCount = 1,
-          message = "Loaded PS1 PS-X EXE payload ($payloadLen bytes) at 0x%08X".format(tAddr),
+          isPs1Exe = true,
+          message = "Loaded PS1 PS-X EXE ($payloadLen B) at 0x%08X (PC=0x%08X, SP=0x%08X)".format(
+            hdr.tAddr, hdr.pc0, stackPtr,
+          ),
         )
       }
     }
     if (elfBytes.size < 52) return ElfLoadResult(false, message = "Binary too small for ELF32 header")
 
-    // Check ~PSP encrypted PRX signature
+    // Check ~PSP encrypted PRX signature (commercial UMD binary)
     if (elfBytes[0] == '~'.code.toByte() && elfBytes[1] == 'P'.code.toByte() &&
       elfBytes[2] == 'S'.code.toByte() && elfBytes[3] == 'P'.code.toByte()
     ) {
       return ElfLoadResult(
         success = false,
         isEncryptedPrx = true,
-        message = "Encrypted ~PSP PRX executable detected (commercial UMD binary). Decrypt or use an unencrypted ELF/PBP homebrew binary.",
+        message = "Encrypted ~PSP PRX executable detected (commercial UMD binary). Native C++ PPSSPP Kirk decryption or an unencrypted ELF/PBP homebrew binary is required.",
       )
     }
 
@@ -67,7 +85,7 @@ object PspElfLoader {
     val phEntSize = buf.getShort(42).toInt() and 0xFFFF
     val phNum = buf.getShort(44).toInt() and 0xFFFF
 
-    // ET_EXEC (2) has absolute virtual addresses; ET_SCE_EXEC (0xFFA0) or ET_DYN may use relative offsets
+    // ET_EXEC (2) uses absolute virtual addresses; ET_SCE_EXEC (0xFFA0) or ET_DYN may use relative offsets
     val relocateBase = if (eType == 2 && eEntry >= PspMemory.RAM_BASE) 0 else defaultBase
     if (eEntry < PspMemory.RAM_BASE) eEntry += relocateBase
 
@@ -96,9 +114,11 @@ object PspElfLoader {
     return ElfLoadResult(
       success = loaded > 0,
       entryPoint = eEntry,
+      globalPointer = 0,
+      stackPointer = 0x08FF0000,
       loadBase = defaultBase,
       segmentCount = loaded,
-      message = if (loaded > 0) "Loaded $loaded MIPS ELF segment(s)" else "No PT_LOAD segments found",
+      message = if (loaded > 0) "Loaded $loaded MIPS Allegrex ELF segment(s)" else "No PT_LOAD segments found",
     )
   }
 

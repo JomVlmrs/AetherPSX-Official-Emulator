@@ -5,6 +5,7 @@ import com.example.psp.fs.IsoCsoReader
 import com.example.psp.fs.PbpParser
 import com.example.psp.fs.PspGameEntry
 import com.example.psp.fs.PspGameFormat
+import com.example.psp.fs.PsxDiscReader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,12 +29,24 @@ data class EmulatorTelemetry(
   val isRunning: Boolean = false,
   val isEncryptedPrxNotice: Boolean = false,
   val bootHeaderHex: String = "",
+  val engineCore: String = "PPSSPP-HLE",
+  val discDetail: String = "",
 )
 
+/**
+ * Dual-core HLE emulator orchestrator:
+ * - PSP (.ISO / .CSO / .PBP / .ELF) -> PPSSPP-aligned HLE Allegrex core
+ * - PS1 (.BIN / .IMG / .EXE) & PS1-to-PSP (EBOOT.PBP PSISOIMG0000) -> DuckStation-aligned HLE R3000A core
+ */
 class PspEmulatorEngine {
   val memory = PspMemory()
   val kernel = PspHleKernel(memory)
-  val cpu = MipsCpu(memory) { code, c -> kernel.handleSyscall(code, c) }
+  val psx = PsxSubsystem(memory, kernel)
+  val cpu = MipsCpu(
+    memory = memory,
+    onSyscall = { code, c -> kernel.handleSyscall(code, c) },
+    onBiosCall = { vec, c -> psx.handleBiosCall(vec, c) },
+  )
 
   private val pixelBuffer = IntArray(PspHleKernel.SCREEN_WIDTH * PspHleKernel.SCREEN_HEIGHT)
   private val _frameBitmap = MutableStateFlow<Bitmap?>(null)
@@ -44,54 +57,163 @@ class PspEmulatorEngine {
 
   private var runnerJob: Job? = null
   private var activeScope: CoroutineScope? = null
+  private var activeCoreName: String = "PPSSPP-HLE"
 
   fun loadAndStart(game: PspGameEntry, scope: CoroutineScope, soundEnabled: Boolean) {
     stop()
     activeScope = scope
-    memory.reset()
+    val isPs1Format = game.format == PspGameFormat.PS1_BIN ||
+      game.format == PspGameFormat.PS1_PBP ||
+      game.format == PspGameFormat.PSX_EXE
+    activeCoreName = if (isPs1Format) "DuckStation-HLE" else "PPSSPP-HLE"
+
+    memory.reset(enablePs1Mode = isPs1Format)
+    memory.psxMmio = if (isPs1Format) psx else null
     kernel.reset()
     kernel.soundEnabled = soundEnabled
+    if (isPs1Format) psx.reset()
 
     val file = File(game.filePath)
-    val binaryBytes: ByteArray? = when (game.format) {
-      PspGameFormat.PBP, PspGameFormat.PS1_PBP -> PbpParser.parse(file, includeDataPsp = true)?.second
-      PspGameFormat.ELF, PspGameFormat.PSX_EXE -> if (file.exists()) file.readBytes() else null
-      PspGameFormat.ISO, PspGameFormat.CSO -> IsoCsoReader.extractBootBinary(file)
-      PspGameFormat.PS1_BIN -> {
-        val header = ByteArray(minOf(file.length(), 256 * 1024L).toInt())
-        file.inputStream().use { it.read(header) }
-        if (com.example.psp.fs.PsxDiscReader.isPsxExe(header)) header else null
+    // Wire ms0:/ root for sandboxed sceIoOpen/Read/Write if game sits inside Memory Stick tree
+    val msRoot = file.parentFile?.let { dir ->
+      var cur: File? = dir
+      while (cur != null && cur.name != "PSP" && cur.name != "ISO") {
+        cur = cur.parentFile
       }
+      cur?.parentFile ?: file.parentFile
     }
+    kernel.setMemoryStickRoot(msRoot)
+
+    val (binaryBytes, discDiagnostic, bootHexHint) = resolveBootBinary(game, file)
 
     if (binaryBytes == null || binaryBytes.isEmpty()) {
-      val msg = if (game.format == PspGameFormat.PS1_BIN || game.format == PspGameFormat.PS1_PBP) {
-        "PS1 Disc Image (${game.discId}) inspected. Full commercial PS1 POPS/BIOS disc emulation requires an unencrypted PS-X EXE or MIPS homebrew binary."
-      } else {
+      val fallbackMsg = discDiagnostic.ifBlank {
         "Unable to locate bootable binary in ${game.relativePath}"
       }
       _telemetry.value = EmulatorTelemetry(
-        statusMessage = msg,
+        statusMessage = fallbackMsg,
         isRunning = false,
-        isEncryptedPrxNotice = game.format == PspGameFormat.PS1_BIN || game.format == PspGameFormat.PS1_PBP,
+        isEncryptedPrxNotice = true,
+        bootHeaderHex = bootHexHint,
+        engineCore = activeCoreName,
+        discDetail = "${game.format.name} • ${game.discId}",
       )
       return
     }
 
     val loadResult = PspElfLoader.loadElf(binaryBytes, memory)
     if (!loadResult.success) {
-      val headerHex = binaryBytes.take(16).joinToString(" ") { "%02X".format(it) }
+      val headerHex = bootHexHint.ifBlank {
+        binaryBytes.take(16).joinToString(" ") { "%02X".format(it) }
+      }
       _telemetry.value = EmulatorTelemetry(
         statusMessage = loadResult.message,
         isRunning = false,
         isEncryptedPrxNotice = loadResult.isEncryptedPrx || game.format == PspGameFormat.PS1_PBP,
         bootHeaderHex = headerHex,
+        engineCore = activeCoreName,
+        discDetail = discDiagnostic.ifBlank { "${game.format.name} • ${game.discId}" },
       )
       return
     }
 
-    cpu.reset(entryPc = loadResult.entryPoint, stackPointer = if (memory.ps1Mode) 0x801FFF00.toInt() else 0x08FF0000)
+    // Ensure PS1 subsystem is wired if an ELF/PBP unexpectedly contained a PS-X EXE payload
+    if (loadResult.isPs1Exe || memory.ps1Mode) {
+      activeCoreName = "DuckStation-HLE"
+      memory.ps1Mode = true
+      memory.psxMmio = psx
+      // Re-install BIOS trampolines safely after RAM load (without wiping game bytes at 0x80010000+)
+      memory.writeWord(0x000000A0, 0x03E00008)
+      memory.writeWord(0x000000B0, 0x03E00008)
+      memory.writeWord(0x000000C0, 0x03E00008)
+    }
+
+    cpu.reset(
+      entryPc = loadResult.entryPoint,
+      stackPointer = loadResult.stackPointer,
+      globalPointer = loadResult.globalPointer,
+    )
+    _telemetry.value = EmulatorTelemetry(
+      pcHex = "0x%08X".format(loadResult.entryPoint),
+      statusMessage = loadResult.message,
+      isRunning = true,
+      engineCore = activeCoreName,
+      discDetail = discDiagnostic,
+    )
     startLoop(scope)
+  }
+
+  private fun resolveBootBinary(game: PspGameEntry, file: File): Triple<ByteArray?, String, String> {
+    return when (game.format) {
+      PspGameFormat.PS1_BIN -> {
+        val extraction = PsxDiscReader.extractPsxExeFromDisc(file)
+        val detail = buildString {
+          append(extraction.discInfo.discId)
+          if (extraction.discInfo.totalSectors > 0) {
+            append(" • ${extraction.discInfo.totalSectors} sectors (${extraction.discInfo.sectorSize}B)")
+          }
+          if (!extraction.discInfo.bootExePath.isNullOrBlank()) {
+            append(" • BOOT=${extraction.discInfo.bootExePath}")
+          }
+        }
+        Triple(extraction.exeBytes, extraction.message.ifBlank { detail }, "")
+      }
+
+      PspGameFormat.PS1_PBP -> {
+        val parsed = PbpParser.parse(file, includeDataPsp = true)
+        val contents = parsed?.first
+        val dataPsp = parsed?.second
+        // First try unencrypted PS-X EXE / ELF inside DATA.PSP
+        if (dataPsp != null && dataPsp.isNotEmpty() && PsxDiscReader.isPsxExe(dataPsp)) {
+          return Triple(dataPsp, "PS1-to-PSP unencrypted PS-X EXE payload", "")
+        }
+        // Next inspect DATA.PSAR (PSISOIMG0000 / PSTITLEIMG0000)
+        if (contents != null && contents.dataPsarOffset > 0L) {
+          val psarExtraction = PsxDiscReader.extractUnencryptedPsxExeFromPbp(
+            pbpFile = file,
+            dataPsarOffset = contents.dataPsarOffset,
+            fallbackTitle = game.title,
+          )
+          if (psarExtraction != null) {
+            val hdrHex = psarExtraction.psarInfo?.headerHex.orEmpty()
+            return Triple(psarExtraction.exeBytes, psarExtraction.message, hdrHex)
+          }
+        }
+        // Fallback: hand DATA.PSP to loader so ~PSP encrypted PRX or ELF is diagnosed accurately
+        val hex = dataPsp?.take(16)?.joinToString(" ") { "%02X".format(it) }.orEmpty()
+        Triple(
+          dataPsp,
+          "PS1-to-PSP EBOOT (${game.discId}) requires an unencrypted PSISOIMG0000 ISO or PS-X EXE payload for DuckStation-HLE boot.",
+          hex,
+        )
+      }
+
+      PspGameFormat.PSX_EXE -> {
+        val bytes = if (file.exists()) file.readBytes() else null
+        Triple(bytes, "Standalone PS-X EXE • ${game.discId}", "")
+      }
+
+      PspGameFormat.PBP -> {
+        val bytes = PbpParser.parse(file, includeDataPsp = true)?.second
+        Triple(bytes, "PSP EBOOT.PBP • ${game.discId}", "")
+      }
+
+      PspGameFormat.ELF -> {
+        val bytes = if (file.exists()) file.readBytes() else null
+        Triple(bytes, "PSP MIPS ELF • ${game.discId}", "")
+      }
+
+      PspGameFormat.ISO, PspGameFormat.CSO -> {
+        val bytes = IsoCsoReader.extractBootBinary(file)
+        val hex = bytes?.take(16)?.joinToString(" ") { "%02X".format(it) }.orEmpty()
+        val msg = if (bytes == null) {
+          "Unable to locate PSP_GAME/SYSDIR/BOOT.BIN or EBOOT.BIN in ${game.relativePath}."
+        } else {
+          "${game.format.name} • ${game.discId}"
+        }
+        Triple(bytes, msg, hex)
+      }
+    }
   }
 
   fun setPaused(paused: Boolean) {
@@ -152,7 +274,7 @@ class PspEmulatorEngine {
     runnerJob?.cancel()
     runnerJob = null
     cpu.halted = true
-    _telemetry.value = EmulatorTelemetry(isRunning = false, statusMessage = "Stopped")
+    _telemetry.value = EmulatorTelemetry(isRunning = false, statusMessage = "Stopped", engineCore = activeCoreName)
   }
 
   private fun startLoop(scope: CoroutineScope) {
@@ -162,7 +284,11 @@ class PspEmulatorEngine {
       var lastFpsTime = System.currentTimeMillis()
       var lastInstrCount = cpu.totalInstructions
 
-      _telemetry.value = _telemetry.value.copy(isRunning = true, statusMessage = "MIPS R4000 Active")
+      _telemetry.value = _telemetry.value.copy(
+        isRunning = true,
+        statusMessage = if (memory.ps1Mode) "R3000A Active ($activeCoreName)" else "Allegrex Active ($activeCoreName)",
+        engineCore = activeCoreName,
+      )
 
       while (isActive && !cpu.halted && !kernel.exitRequested) {
         val frameStart = System.currentTimeMillis()
@@ -173,6 +299,10 @@ class PspEmulatorEngine {
         while (steps < maxStepsPerFrame && !kernel.frameReady && !cpu.halted) {
           cpu.step()
           steps++
+        }
+
+        if (memory.ps1Mode) {
+          psx.tickVBlank()
         }
 
         renderFrameSnapshot()
@@ -188,6 +318,8 @@ class PspEmulatorEngine {
             pcHex = "0x%08X".format(cpu.pc),
             statusMessage = "Running",
             isRunning = true,
+            engineCore = activeCoreName,
+            discDetail = if (memory.ps1Mode) psx.readConsoleSummary().take(80) else "${kernel.cpuClockMhz}/${kernel.busClockMhz} MHz",
           )
           framesThisSecond = 0
           lastFpsTime = now
@@ -198,12 +330,20 @@ class PspEmulatorEngine {
         delay(sleepMs)
       }
 
-      _telemetry.value = _telemetry.value.copy(isRunning = false, statusMessage = "Exited to XMB")
+      _telemetry.value = _telemetry.value.copy(
+        isRunning = false,
+        statusMessage = "Exited to XMB",
+        engineCore = activeCoreName,
+      )
     }
   }
 
   private fun renderFrameSnapshot() {
-    kernel.copyFramebufferToPixels(pixelBuffer)
+    if (memory.ps1Mode) {
+      psx.blitToArgbFramebuffer(pixelBuffer, PspHleKernel.SCREEN_WIDTH, PspHleKernel.SCREEN_HEIGHT)
+    } else {
+      kernel.copyFramebufferToPixels(pixelBuffer)
+    }
     val bmp = Bitmap.createBitmap(
       pixelBuffer,
       PspHleKernel.SCREEN_WIDTH,
