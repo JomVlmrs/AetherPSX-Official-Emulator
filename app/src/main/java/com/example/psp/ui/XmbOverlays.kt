@@ -2,6 +2,7 @@ package com.example.psp.ui
 
 import android.graphics.BitmapFactory
 import android.widget.MediaController
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -64,6 +65,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import android.net.Uri
+import com.example.psp.emu.ExternalEmulatorLauncher
 import com.example.psp.fs.PspMemoryStickManager
 import com.example.psp.xmb.ActiveOverlay
 import com.example.psp.xmb.FirmwareType
@@ -819,17 +822,38 @@ private fun GameInspectorContent(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
+      val context = LocalContext.current
+      val extLabel = remember(game.filePath, game.format) {
+        ExternalEmulatorLauncher.recommendedLabel(context, game)
+      }
       Spacer(Modifier.height(4.dp))
-      Button(
-        onClick = onLaunch,
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(48.dp)
-          .testTag("inspector_launch_button"),
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Icon(Icons.Default.PlayArrow, contentDescription = null)
-        Spacer(Modifier.width(8.dp))
-        Text("Boot in Emulator")
+        Button(
+          onClick = onLaunch,
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("inspector_launch_button"),
+        ) {
+          Icon(Icons.Default.PlayArrow, contentDescription = null)
+          Spacer(Modifier.width(6.dp))
+          Text("Boot Built-in", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        OutlinedButton(
+          onClick = {
+            val msg = ExternalEmulatorLauncher.launchRecommended(context, game)
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+          },
+          modifier = Modifier
+            .weight(1f)
+            .height(48.dp)
+            .testTag("inspector_external_launch_button"),
+        ) {
+          Text(extLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
       }
       Spacer(Modifier.height(12.dp))
     }

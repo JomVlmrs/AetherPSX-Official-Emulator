@@ -34,6 +34,7 @@ data class PspGameEntry(
   val pic1Png: ByteArray? = null,
   val isEncryptedPrx: Boolean = false,
   val isoEntries: List<String> = emptyList(),
+  val contentUri: String? = null,
 )
 
 data class PspSaveEntry(
@@ -1576,11 +1577,12 @@ class PspMemoryStickManager(private val context: Context) {
                 lastFolder.equals("PS1", true) ||
                 lastFolder.equals("PSX", true) ||
                 isFirmwareFolderName(lastFolder)
+              val docContentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
               inspectMountedFile(synced, relLabel, folderId)?.let { entry ->
                 // Only keep per-game subfolders for PS1 games, PS1-to-PSP conversions, and firmware updaters.
                 // Native PSP games are loaded flat (no per-game subfolder).
                 if (isContainerFolder || isPs1EntryFormat(entry.format)) {
-                  entries.add(entry)
+                  entries.add(entry.copy(contentUri = docContentUri))
                 }
               }
             }

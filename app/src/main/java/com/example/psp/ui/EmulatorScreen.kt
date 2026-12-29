@@ -1,6 +1,7 @@
 package com.example.psp.ui
 
 import android.graphics.Bitmap
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -10,6 +11,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +62,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +71,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.psp.emu.EmulatorTelemetry
+import com.example.psp.emu.ExternalEmulatorLauncher
 import com.example.psp.emu.PspButtons
 import com.example.psp.fs.PspGameEntry
 import com.example.ui.theme.PspAmberWarn
@@ -305,15 +311,17 @@ private fun EmulatorTopToolbar(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        if (!compact) {
-          Text(
-            text = "${telemetry.engineCore} • ${telemetry.fps} FPS • ${telemetry.pcHex} • ${game.discId}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
+        Text(
+          text = if (compact) {
+            "${telemetry.engineCore} • ${telemetry.fps} FPS • ${game.discId}"
+          } else {
+            "${telemetry.engineCore} • ${telemetry.fps} FPS • ${telemetry.pcHex} • ${game.discId}"
+          },
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
       IconButton(onClick = onSaveState, modifier = Modifier.testTag("emu_save_state_btn")) {
         Icon(Icons.Default.Save, contentDescription = "Save State", tint = Color.White)
@@ -355,21 +363,27 @@ private fun PspViewportFrame(
     contentAlignment = Alignment.Center,
   ) {
     if (telemetry.isEncryptedPrxNotice) {
+      val context = LocalContext.current
+      val extLabel = remember(game.filePath, game.format) {
+        ExternalEmulatorLauncher.recommendedLabel(context, game)
+      }
       Column(
         modifier = Modifier
           .fillMaxSize()
+          .verticalScroll(rememberScrollState())
           .padding(14.dp),
         verticalArrangement = Arrangement.Center,
       ) {
         Text(
           text = "${telemetry.engineCore} BOOT INSPECTOR • ${game.discId}",
-          style = MaterialTheme.typography.titleMedium,
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
           color = PspAmberWarn,
         )
         Spacer(Modifier.height(6.dp))
         Text(
           text = telemetry.statusMessage,
-          style = MaterialTheme.typography.bodyMedium,
+          style = MaterialTheme.typography.bodySmall,
           color = Color.White,
         )
         if (telemetry.discDetail.isNotEmpty()) {
@@ -381,16 +395,40 @@ private fun PspViewportFrame(
           )
         }
         if (telemetry.bootHeaderHex.isNotEmpty()) {
-          Spacer(Modifier.height(6.dp))
+          Spacer(Modifier.height(4.dp))
           Text(
-            text = "Header: ${telemetry.bootHeaderHex}",
+            text = telemetry.bootHeaderHex,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
           )
         }
         Spacer(Modifier.height(10.dp))
-        Button(onClick = onExitToXmb, modifier = Modifier.testTag("diag_return_xmb_btn")) {
-          Text("Return to XMB")
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Button(
+            onClick = {
+              val msg = ExternalEmulatorLauncher.launchRecommended(context, game)
+              Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            },
+            modifier = Modifier
+              .weight(1f)
+              .height(48.dp)
+              .testTag("diag_open_external_btn"),
+          ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(extLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+          OutlinedButton(
+            onClick = onExitToXmb,
+            modifier = Modifier
+              .height(48.dp)
+              .testTag("diag_return_xmb_btn"),
+          ) {
+            Text("XMB", maxLines = 1)
+          }
         }
       }
     } else if (frameBitmap != null) {

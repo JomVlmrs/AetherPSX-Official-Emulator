@@ -21,6 +21,9 @@ class MipsCpu(
   var inDelaySlot: Boolean = false
   var totalInstructions: Long = 0L
   var halted: Boolean = false
+  var unhandledOpcodes: Int = 0
+  var lastUnhandledPc: Int = 0
+  var lastUnhandledInstr: Int = 0
 
   fun reset(
     entryPc: Int = 0x08800000,
@@ -37,6 +40,9 @@ class MipsCpu(
     inDelaySlot = false
     totalInstructions = 0L
     halted = false
+    unhandledOpcodes = 0
+    lastUnhandledPc = 0
+    lastUnhandledInstr = 0
     gpr[28] = globalPointer // $gp
     gpr[29] = stackPointer  // $sp
     gpr[31] = 0x00000000    // $ra
@@ -282,6 +288,79 @@ class MipsCpu(
         }
         memory.writeWord(aligned, res)
       }
+      0x14 -> { // BEQL
+        if (gpr[rs] == gpr[rt]) {
+          branchTaken = true
+          branchTarget = curPc + 4 + (simm shl 2)
+        } else {
+          // Nullify delay slot
+          gpr[0] = 0
+          totalInstructions++
+          pc = targetNextPc + 4
+          nextPc = pc + 4
+          inDelaySlot = false
+          return true
+        }
+      }
+      0x15 -> { // BNEL
+        if (gpr[rs] != gpr[rt]) {
+          branchTaken = true
+          branchTarget = curPc + 4 + (simm shl 2)
+        } else {
+          gpr[0] = 0
+          totalInstructions++
+          pc = targetNextPc + 4
+          nextPc = pc + 4
+          inDelaySlot = false
+          return true
+        }
+      }
+      0x16 -> { // BLEZL
+        if (gpr[rs] <= 0) {
+          branchTaken = true
+          branchTarget = curPc + 4 + (simm shl 2)
+        } else {
+          gpr[0] = 0
+          totalInstructions++
+          pc = targetNextPc + 4
+          nextPc = pc + 4
+          inDelaySlot = false
+          return true
+        }
+      }
+      0x17 -> { // BGTZL
+        if (gpr[rs] > 0) {
+          branchTaken = true
+          branchTarget = curPc + 4 + (simm shl 2)
+        } else {
+          gpr[0] = 0
+          totalInstructions++
+          pc = targetNextPc + 4
+          nextPc = pc + 4
+          inDelaySlot = false
+          return true
+        }
+      }
+      0x1F -> { // SPECIAL3 (Allegrex BSHFL: WSBH / SEB / SEH)
+        if (funct == 0x20) {
+          when (shamt) {
+            0x02 -> { // WSBH
+              val v = gpr[rt]
+              val loSwap = ((v and 0x00FF) shl 8) or ((v ushr 8) and 0x00FF)
+              val hiSwap = (((v ushr 16) and 0x00FF) shl 8) or ((v ushr 24) and 0x00FF)
+              setReg(rd, (hiSwap shl 16) or loSwap)
+            }
+            0x10 -> setReg(rd, (gpr[rt] shl 24) shr 24) // SEB
+            0x18 -> setReg(rd, (gpr[rt] shl 16) shr 16) // SEH
+            else -> recordUnhandled(curPc, instr)
+          }
+        } else {
+          recordUnhandled(curPc, instr)
+        }
+      }
+      else -> {
+        recordUnhandled(curPc, instr)
+      }
     }
 
     gpr[0] = 0
@@ -296,6 +375,12 @@ class MipsCpu(
       return false
     }
     return true
+  }
+
+  private fun recordUnhandled(curPc: Int, instr: Int) {
+    unhandledOpcodes++
+    lastUnhandledPc = curPc
+    lastUnhandledInstr = instr
   }
 
   private fun setReg(reg: Int, value: Int) {

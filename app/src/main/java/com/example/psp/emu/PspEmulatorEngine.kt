@@ -72,80 +72,86 @@ class PspEmulatorEngine {
       game.format == PspGameFormat.PSX_EXE
     activeCoreName = if (isPs1Format) "DuckStation-HLE" else "PPSSPP-HLE"
 
-    memory.reset(enablePs1Mode = isPs1Format)
-    memory.psxMmio = if (isPs1Format) psx else null
-    kernel.reset()
-    kernel.soundEnabled = soundEnabled
-    if (isPs1Format) psx.reset()
-
-    val file = File(game.filePath)
-    // Wire ms0:/ root for sandboxed sceIoOpen/Read/Write so all games share the real Memory Stick SAVEDATA folder
-    val msRoot = msRootOverride ?: file.parentFile?.let { dir ->
-      var cur: File? = dir
-      while (cur != null && cur.name != "PSP" && cur.name != "ISO") {
-        cur = cur.parentFile
-      }
-      cur?.parentFile ?: file.parentFile
-    }
-    kernel.setMemoryStickRoot(msRoot)
-
-    val (binaryBytes, discDiagnostic, bootHexHint) = resolveBootBinary(game, file)
-
-    if (binaryBytes == null || binaryBytes.isEmpty()) {
-      val fallbackMsg = discDiagnostic.ifBlank {
-        "Unable to locate bootable binary in ${game.relativePath}"
-      }
-      _telemetry.value = EmulatorTelemetry(
-        statusMessage = fallbackMsg,
-        isRunning = false,
-        isEncryptedPrxNotice = true,
-        bootHeaderHex = bootHexHint,
-        engineCore = activeCoreName,
-        discDetail = "${game.format.name} • ${game.discId}",
-      )
-      return
-    }
-
-    val loadResult = PspElfLoader.loadElf(binaryBytes, memory)
-    if (!loadResult.success) {
-      val headerHex = bootHexHint.ifBlank {
-        binaryBytes.take(16).joinToString(" ") { "%02X".format(it) }
-      }
-      _telemetry.value = EmulatorTelemetry(
-        statusMessage = loadResult.message,
-        isRunning = false,
-        isEncryptedPrxNotice = loadResult.isEncryptedPrx || game.format == PspGameFormat.PS1_PBP,
-        bootHeaderHex = headerHex,
-        engineCore = activeCoreName,
-        discDetail = discDiagnostic.ifBlank { "${game.format.name} • ${game.discId}" },
-      )
-      return
-    }
-
-    // Ensure PS1 subsystem is wired if an ELF/PBP unexpectedly contained a PS-X EXE payload
-    if (loadResult.isPs1Exe || memory.ps1Mode) {
-      activeCoreName = "DuckStation-HLE"
-      memory.ps1Mode = true
-      memory.psxMmio = psx
-      // Re-install BIOS trampolines safely after RAM load (without wiping game bytes at 0x80010000+)
-      memory.writeWord(0x000000A0, 0x03E00008)
-      memory.writeWord(0x000000B0, 0x03E00008)
-      memory.writeWord(0x000000C0, 0x03E00008)
-    }
-
-    cpu.reset(
-      entryPc = loadResult.entryPoint,
-      stackPointer = loadResult.stackPointer,
-      globalPointer = loadResult.globalPointer,
-    )
     _telemetry.value = EmulatorTelemetry(
-      pcHex = "0x%08X".format(loadResult.entryPoint),
-      statusMessage = loadResult.message,
-      isRunning = true,
+      statusMessage = "Loading ${game.title}...",
+      isRunning = false,
       engineCore = activeCoreName,
-      discDetail = discDiagnostic,
+      discDetail = "${game.format.name} • ${game.discId}",
     )
-    startLoop(scope)
+
+    runnerJob = scope.launch(Dispatchers.IO) {
+      memory.reset(enablePs1Mode = isPs1Format)
+      memory.psxMmio = if (isPs1Format) psx else null
+      kernel.reset()
+      kernel.soundEnabled = soundEnabled
+      if (isPs1Format) psx.reset()
+
+      val file = File(game.filePath)
+      val msRoot = msRootOverride ?: file.parentFile?.let { dir ->
+        var cur: File? = dir
+        while (cur != null && cur.name != "PSP" && cur.name != "ISO") {
+          cur = cur.parentFile
+        }
+        cur?.parentFile ?: file.parentFile
+      }
+      kernel.setMemoryStickRoot(msRoot)
+
+      val (binaryBytes, discDiagnostic, bootHexHint) = resolveBootBinary(game, file)
+
+      if (binaryBytes == null || binaryBytes.isEmpty()) {
+        val fallbackMsg = discDiagnostic.ifBlank {
+          "Unable to locate bootable binary in ${game.relativePath}"
+        }
+        _telemetry.value = EmulatorTelemetry(
+          statusMessage = fallbackMsg,
+          isRunning = false,
+          isEncryptedPrxNotice = true,
+          bootHeaderHex = bootHexHint,
+          engineCore = activeCoreName,
+          discDetail = "${game.format.name} • ${game.discId}",
+        )
+        return@launch
+      }
+
+      val loadResult = PspElfLoader.loadElf(binaryBytes, memory)
+      if (!loadResult.success) {
+        val headerHex = bootHexHint.ifBlank {
+          binaryBytes.take(16).joinToString(" ") { "%02X".format(it) }
+        }
+        _telemetry.value = EmulatorTelemetry(
+          statusMessage = loadResult.message,
+          isRunning = false,
+          isEncryptedPrxNotice = true,
+          bootHeaderHex = headerHex,
+          engineCore = activeCoreName,
+          discDetail = discDiagnostic.ifBlank { "${game.format.name} • ${game.discId}" },
+        )
+        return@launch
+      }
+
+      if (loadResult.isPs1Exe || memory.ps1Mode) {
+        activeCoreName = "DuckStation-HLE"
+        memory.ps1Mode = true
+        memory.psxMmio = psx
+        memory.writeWord(0x000000A0, 0x03E00008)
+        memory.writeWord(0x000000B0, 0x03E00008)
+        memory.writeWord(0x000000C0, 0x03E00008)
+      }
+
+      cpu.reset(
+        entryPc = loadResult.entryPoint,
+        stackPointer = loadResult.stackPointer,
+        globalPointer = loadResult.globalPointer,
+      )
+      _telemetry.value = EmulatorTelemetry(
+        pcHex = "0x%08X".format(loadResult.entryPoint),
+        statusMessage = loadResult.message,
+        isRunning = true,
+        engineCore = activeCoreName,
+        discDetail = discDiagnostic,
+      )
+      runEmulationLoop(game, isPs1Format)
+    }
   }
 
   private fun resolveBootBinary(game: PspGameEntry, file: File): Triple<ByteArray?, String, String> {
@@ -279,75 +285,133 @@ class PspEmulatorEngine {
     runnerJob?.cancel()
     runnerJob = null
     cpu.halted = true
+    _frameBitmap.value = null
     _telemetry.value = EmulatorTelemetry(isRunning = false, statusMessage = "Stopped", engineCore = activeCoreName)
   }
 
   private fun startLoop(scope: CoroutineScope) {
     runnerJob?.cancel()
     runnerJob = scope.launch(Dispatchers.Default) {
-      var framesThisSecond = 0
-      var lastFpsTime = System.currentTimeMillis()
-      var lastInstrCount = cpu.totalInstructions
-
-      _telemetry.value = _telemetry.value.copy(
-        isRunning = true,
-        statusMessage = if (memory.ps1Mode) "R3000A Active ($activeCoreName)" else "Allegrex Active ($activeCoreName)",
-        engineCore = activeCoreName,
-      )
-
-      while (isActive && !cpu.halted && !kernel.exitRequested) {
-        val frameStart = System.currentTimeMillis()
-        kernel.frameReady = false
-
-        var steps = 0
-        val maxStepsPerFrame = 80_000
-        while (steps < maxStepsPerFrame && !kernel.frameReady && !cpu.halted) {
-          cpu.step()
-          steps++
-        }
-
-        if (memory.ps1Mode) {
-          psx.tickVBlank()
-        }
-
-        renderFrameSnapshot()
-        framesThisSecond++
-
-        val now = System.currentTimeMillis()
-        if (now - lastFpsTime >= 1000L) {
-          val ips = cpu.totalInstructions - lastInstrCount
-          lastInstrCount = cpu.totalInstructions
-          _telemetry.value = EmulatorTelemetry(
-            fps = framesThisSecond,
-            instructionsPerSecond = ips,
-            pcHex = "0x%08X".format(cpu.pc),
-            statusMessage = "Running",
-            isRunning = true,
-            engineCore = activeCoreName,
-            discDetail = if (memory.ps1Mode) psx.readConsoleSummary().take(80) else "${kernel.cpuClockMhz}/${kernel.busClockMhz} MHz",
-          )
-          framesThisSecond = 0
-          lastFpsTime = now
-        }
-
-        val elapsed = System.currentTimeMillis() - frameStart
-        val sleepMs = (16L - elapsed).coerceAtLeast(1L)
-        delay(sleepMs)
-      }
-
-      _telemetry.value = _telemetry.value.copy(
-        isRunning = false,
-        statusMessage = "Exited to XMB",
-        engineCore = activeCoreName,
-      )
+      runEmulationLoop(null, memory.ps1Mode)
     }
   }
 
-  private fun renderFrameSnapshot() {
+  private suspend fun runEmulationLoop(game: PspGameEntry?, isPs1Format: Boolean) {
+    var framesThisSecond = 0
+    var totalFrames = 0
+    var hasVisibleFrame = false
+    var lastFpsTime = System.currentTimeMillis()
+    var lastInstrCount = cpu.totalInstructions
+
+    _telemetry.value = _telemetry.value.copy(
+      isRunning = true,
+      statusMessage = if (memory.ps1Mode) "R3000A Active ($activeCoreName)" else "Allegrex Active ($activeCoreName)",
+      engineCore = activeCoreName,
+    )
+
+    while (kotlinx.coroutines.currentCoroutineContext().isActive && !cpu.halted && !kernel.exitRequested) {
+      val frameStart = System.currentTimeMillis()
+      kernel.frameReady = false
+
+      var steps = 0
+      val maxStepsPerFrame = 80_000
+      while (steps < maxStepsPerFrame && !kernel.frameReady && !cpu.halted) {
+        cpu.step()
+        steps++
+      }
+
+      if (memory.ps1Mode) {
+        psx.tickVBlank()
+      }
+
+      val visible = renderFrameSnapshot()
+      if (visible) hasVisibleFrame = true
+      framesThisSecond++
+      totalFrames++
+
+      // If a commercial game stalls on black screen due to unsupported Allegrex/VFPU/GPU/syscall features,
+      // show a clear Boot Inspector with one-tap handoff to PPSSPP or DuckStation instead of a black box.
+      val isCommercial = game != null && (game.format == PspGameFormat.ISO || game.format == PspGameFormat.CSO || game.isEncryptedPrx || game.format == PspGameFormat.PS1_PBP || game.format == PspGameFormat.PS1_BIN)
+      if (!hasVisibleFrame && totalFrames >= 75 && (cpu.unhandledOpcodes > 0 || kernel.unhandledSyscalls > 0 || isCommercial)) {
+        cpu.halted = true
+        val targetApp = if (isPs1Format) "DuckStation" else "PPSSPP"
+        val details = buildString {
+          append("No display output after $totalFrames frames in the built-in Kotlin HLE core. ")
+          if (cpu.unhandledOpcodes > 0) append("Hit ${cpu.unhandledOpcodes} unsupported opcode(s) (last 0x%08X @ 0x%08X). ".format(cpu.lastUnhandledInstr, cpu.lastUnhandledPc))
+          if (kernel.unhandledSyscalls > 0) append("Hit ${kernel.unhandledSyscalls} unsupported syscall(s). ")
+          append("Commercial titles need native C++ $targetApp (full CPU/VFPU, 3D GPU, BIOS & audio).")
+        }
+        _frameBitmap.value = null
+        _telemetry.value = EmulatorTelemetry(
+          fps = 0,
+          instructionsPerSecond = cpu.totalInstructions,
+          pcHex = "0x%08X".format(cpu.pc),
+          statusMessage = details,
+          isRunning = false,
+          isEncryptedPrxNotice = true,
+          bootHeaderHex = "PC=0x%08X • OP=0x%08X".format(cpu.lastUnhandledPc, cpu.lastUnhandledInstr),
+          engineCore = activeCoreName,
+          discDetail = game?.let { "${it.format.name} • ${it.discId} • ${it.relativePath}" }.orEmpty(),
+        )
+        return
+      }
+
+      val now = System.currentTimeMillis()
+      if (now - lastFpsTime >= 1000L) {
+        val ips = cpu.totalInstructions - lastInstrCount
+        lastInstrCount = cpu.totalInstructions
+        _telemetry.value = EmulatorTelemetry(
+          fps = framesThisSecond,
+          instructionsPerSecond = ips,
+          pcHex = "0x%08X".format(cpu.pc),
+          statusMessage = "Running",
+          isRunning = true,
+          engineCore = activeCoreName,
+          discDetail = if (memory.ps1Mode) psx.readConsoleSummary().take(80) else "${kernel.cpuClockMhz}/${kernel.busClockMhz} MHz",
+        )
+        framesThisSecond = 0
+        lastFpsTime = now
+      }
+
+      val elapsed = System.currentTimeMillis() - frameStart
+      val sleepMs = (16L - elapsed).coerceAtLeast(1L)
+      delay(sleepMs)
+    }
+
+    if (kotlinx.coroutines.currentCoroutineContext().isActive && cpu.halted && !kernel.exitRequested && !hasVisibleFrame) {
+      val targetApp = if (isPs1Format) "DuckStation" else "PPSSPP"
+      _frameBitmap.value = null
+      _telemetry.value = EmulatorTelemetry(
+        pcHex = "0x%08X".format(cpu.pc),
+        statusMessage = "Game halted before drawing a frame (PC=0x%08X, unhandled ops=${cpu.unhandledOpcodes}, syscalls=${kernel.unhandledSyscalls}). Use native C++ $targetApp to play this title.".format(cpu.pc),
+        isRunning = false,
+        isEncryptedPrxNotice = true,
+        bootHeaderHex = "OP=0x%08X @ 0x%08X".format(cpu.lastUnhandledInstr, cpu.lastUnhandledPc),
+        engineCore = activeCoreName,
+        discDetail = game?.let { "${it.format.name} • ${it.discId}" }.orEmpty(),
+      )
+      return
+    }
+
+    _telemetry.value = _telemetry.value.copy(
+      isRunning = false,
+      statusMessage = "Exited to XMB",
+      engineCore = activeCoreName,
+    )
+  }
+
+  private fun renderFrameSnapshot(): Boolean {
     if (memory.ps1Mode) {
       psx.blitToArgbFramebuffer(pixelBuffer, PspHleKernel.SCREEN_WIDTH, PspHleKernel.SCREEN_HEIGHT)
     } else {
       kernel.copyFramebufferToPixels(pixelBuffer)
+    }
+    var nonBlack = false
+    for (i in pixelBuffer.indices step 17) {
+      if ((pixelBuffer[i] and 0x00FFFFFF) != 0) {
+        nonBlack = true
+        break
+      }
     }
     val bmp = Bitmap.createBitmap(
       pixelBuffer,
@@ -356,5 +420,6 @@ class PspEmulatorEngine {
       Bitmap.Config.ARGB_8888,
     )
     _frameBitmap.value = bmp
+    return nonBlack
   }
 }

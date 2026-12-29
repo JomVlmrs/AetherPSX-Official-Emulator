@@ -132,16 +132,22 @@ object IsoCsoReader {
         val pic1Entry = pspGameEntries.firstOrNull { !it.isDir && it.name.equals("PIC1.PNG", ignoreCase = true) }
         val sysDirEntry = pspGameEntries.firstOrNull { it.isDir && it.name.equals("SYSDIR", ignoreCase = true) }
         val sysEntries = if (sysDirEntry != null) readDirectory(src, sysDirEntry.lba, sysDirEntry.size) else emptyList()
-        val bootEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("BOOT.BIN", ignoreCase = true) }
-          ?: sysEntries.firstOrNull { !it.isDir && it.name.equals("EBOOT.BIN", ignoreCase = true) }
+        val bootBinEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("BOOT.BIN", ignoreCase = true) }
+        val ebootBinEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("EBOOT.BIN", ignoreCase = true) }
+        val bootBinHeader = bootBinEntry?.let { readFileBytes(src, it.lba, minOf(it.size, 64L), 64) }
+        val ebootBinHeader = ebootBinEntry?.let { readFileBytes(src, it.lba, minOf(it.size, 64L), 64) }
+        val useBootBin = bootBinEntry != null && hasValidBootMagic(bootBinHeader)
+        val bootEntry = when {
+          useBootBin -> bootBinEntry
+          ebootBinEntry != null -> ebootBinEntry
+          else -> bootBinEntry
+        }
+        val bootHeader = if (bootEntry === ebootBinEntry) ebootBinHeader else bootBinHeader
 
         val sfoBytes = sfoEntry?.let { readFileBytes(src, it.lba, it.size, 512 * 1024) }
         val iconBytes = iconEntry?.let { readFileBytes(src, it.lba, it.size, 2 * 1024 * 1024) }
         val pic1Bytes = pic1Entry?.let { readFileBytes(src, it.lba, it.size, 4 * 1024 * 1024) }
-        val bootHeader = bootEntry?.let { readFileBytes(src, it.lba, minOf(it.size, 64L), 64) }
-        val isEncrypted = bootHeader != null && bootHeader.size >= 4 &&
-          bootHeader[0] == '~'.code.toByte() && bootHeader[1] == 'P'.code.toByte() &&
-          bootHeader[2] == 'S'.code.toByte() && bootHeader[3] == 'P'.code.toByte()
+        val isEncrypted = isEncryptedPrxHeader(bootHeader) || isEncryptedPrxHeader(ebootBinHeader) && !useBootBin
 
         IsoDiscInfo(
           metadata = sfoBytes?.let { SfoParser.parse(it) },
@@ -178,14 +184,31 @@ object IsoCsoReader {
         val pspGameEntries = readDirectory(src, pspGameDir.lba, pspGameDir.size)
         val sysDir = pspGameEntries.firstOrNull { it.isDir && it.name.equals("SYSDIR", ignoreCase = true) } ?: return null
         val sysEntries = readDirectory(src, sysDir.lba, sysDir.size)
-        val bootEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("BOOT.BIN", ignoreCase = true) }
-          ?: sysEntries.firstOrNull { !it.isDir && it.name.equals("EBOOT.BIN", ignoreCase = true) }
-          ?: return null
+        val bootBinEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("BOOT.BIN", ignoreCase = true) }
+        val ebootBinEntry = sysEntries.firstOrNull { !it.isDir && it.name.equals("EBOOT.BIN", ignoreCase = true) }
+        val bootBinHeader = bootBinEntry?.let { readFileBytes(src, it.lba, minOf(it.size, 64L), 64) }
+        val bootEntry = when {
+          bootBinEntry != null && hasValidBootMagic(bootBinHeader) -> bootBinEntry
+          ebootBinEntry != null -> ebootBinEntry
+          else -> bootBinEntry
+        } ?: return null
         readFileBytes(src, bootEntry.lba, bootEntry.size, maxBytes)
       }
     } catch (_: Exception) {
       null
     }
+  }
+
+  private fun isEncryptedPrxHeader(hdr: ByteArray?): Boolean =
+    hdr != null && hdr.size >= 4 &&
+      hdr[0] == '~'.code.toByte() && hdr[1] == 'P'.code.toByte() &&
+      hdr[2] == 'S'.code.toByte() && hdr[3] == 'P'.code.toByte()
+
+  private fun hasValidBootMagic(hdr: ByteArray?): Boolean {
+    if (hdr == null || hdr.size < 4) return false
+    val isElf = hdr[0] == 0x7F.toByte() && hdr[1] == 'E'.code.toByte() &&
+      hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
+    return isElf || isEncryptedPrxHeader(hdr)
   }
 
   private fun readDirectory(src: SectorSource, lba: Int, size: Long): List<DirRecord> {

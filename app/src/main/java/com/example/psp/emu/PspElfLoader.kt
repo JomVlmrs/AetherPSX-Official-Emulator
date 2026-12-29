@@ -70,9 +70,22 @@ object PspElfLoader {
       )
     }
 
+    // Detect zero-filled placeholder BOOT.BIN files common on commercial PSP UMDs
+    if (elfBytes.take(16).all { it == 0.toByte() }) {
+      return ElfLoadResult(
+        success = false,
+        isEncryptedPrx = true,
+        message = "This game's BOOT.BIN is a blank/zero-filled placeholder. Commercial PSP games require PPSSPP (native C++ Kirk PRX decryption, VFPU, and 3D GPU).",
+      )
+    }
+
     val buf = ByteBuffer.wrap(elfBytes).order(ByteOrder.LITTLE_ENDIAN)
     if (buf.getInt(0) != ELF_MAGIC) {
-      return ElfLoadResult(false, message = "Invalid ELF magic header")
+      return ElfLoadResult(
+        success = false,
+        isEncryptedPrx = true,
+        message = "Unrecognized boot binary header. Commercial PSP games require PPSSPP or an unencrypted ELF/PBP homebrew binary.",
+      )
     }
     val eType = buf.getShort(16).toInt() and 0xFFFF
     val eMachine = buf.getShort(18).toInt() and 0xFFFF
@@ -85,9 +98,12 @@ object PspElfLoader {
     val phEntSize = buf.getShort(42).toInt() and 0xFFFF
     val phNum = buf.getShort(44).toInt() and 0xFFFF
 
+    val ramBaseUnsigned = PspMemory.RAM_BASE.toLong() and 0xFFFFFFFFL
+    val entryUnsigned = eEntry.toLong() and 0xFFFFFFFFL
+    val isScePrx = eType == 0xFFA0 || eType == 0xFFA4
     // ET_EXEC (2) uses absolute virtual addresses; ET_SCE_EXEC (0xFFA0) or ET_DYN may use relative offsets
-    val relocateBase = if (eType == 2 && eEntry >= PspMemory.RAM_BASE) 0 else defaultBase
-    if (eEntry < PspMemory.RAM_BASE) eEntry += relocateBase
+    val relocateBase = if (eType == 2 && entryUnsigned >= ramBaseUnsigned) 0 else defaultBase
+    if (entryUnsigned < ramBaseUnsigned) eEntry += relocateBase
 
     var loaded = 0
     for (i in 0 until phNum) {
@@ -100,7 +116,8 @@ object PspElfLoader {
       val pFileSz = buf.getInt(off + 16)
       val pMemSz = buf.getInt(off + 20)
 
-      val targetAddr = if (pVaddr >= PspMemory.RAM_BASE) pVaddr else pVaddr + relocateBase
+      val vaddrUnsigned = pVaddr.toLong() and 0xFFFFFFFFL
+      val targetAddr = if (vaddrUnsigned >= ramBaseUnsigned) pVaddr else pVaddr + relocateBase
       if (pFileSz > 0 && pOffset >= 0 && pOffset + pFileSz <= elfBytes.size) {
         memory.writeBytes(targetAddr, elfBytes, pOffset, pFileSz)
       }
@@ -111,6 +128,7 @@ object PspElfLoader {
       loaded++
     }
 
+    val typeNote = if (isScePrx) " (PSP PRX/SCE module)" else ""
     return ElfLoadResult(
       success = loaded > 0,
       entryPoint = eEntry,
@@ -118,7 +136,8 @@ object PspElfLoader {
       stackPointer = 0x08FF0000,
       loadBase = defaultBase,
       segmentCount = loaded,
-      message = if (loaded > 0) "Loaded $loaded MIPS Allegrex ELF segment(s)" else "No PT_LOAD segments found",
+      isEncryptedPrx = isScePrx && loaded == 0,
+      message = if (loaded > 0) "Loaded $loaded MIPS Allegrex ELF segment(s)$typeNote" else "No PT_LOAD segments found$typeNote",
     )
   }
 
